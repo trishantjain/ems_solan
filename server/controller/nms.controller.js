@@ -64,6 +64,7 @@ async function getAlarms(req, res) {
   }
 }
 
+// CREATE DOWNTIME
 async function createDowntime(req, res) {
   try {
     const result = await downtimeService.createDowntime({
@@ -85,6 +86,7 @@ async function createDowntime(req, res) {
   }
 }
 
+// GET EXISTING DOWNTIME
 async function getDowntimes(req, res) {
   try {
     const result = await downtimeService.getDowntimes(req.query);
@@ -110,6 +112,7 @@ async function getDowntimes(req, res) {
   }
 }
 
+// UPDATE EXISTING DOWNTIME
 async function updateDowntime(req, res) {
   try {
     // Accept multiple IDs or a single ID from the request body
@@ -213,11 +216,10 @@ async function getPingConnectivity(req, res) {
   }
 }
 
-// GET DEVICE AVAILABILITY
+// GET DEVICE AVAILABILITY [Grid | Battery | Solar Usage]
 async function getDeviceAvailability(req, res) {
   try {
-    const result =
-      await availabilityService.getDeviceAvailability(req.query);
+    const result = await availabilityService.getDeviceAvailability(req.query);
 
     return res.status(200).json({
       success: true,
@@ -229,7 +231,7 @@ async function getDeviceAvailability(req, res) {
 
     const isValidationError =
       /required|invalid|earlier than|positive integer|between/i.test(
-        err.message
+        err.message,
       );
 
     return res.status(isValidationError ? 400 : 500).json({
@@ -237,6 +239,25 @@ async function getDeviceAvailability(req, res) {
       message: isValidationError
         ? err.message
         : "Failed to fetch device availability",
+    });
+  }
+}
+
+// GET DEVICE STATUS [UP / DOWN]
+async function getDeviceStatus(req, res) {
+  try {
+    const result = await inventoryService.getDeviceStatus(req.query);
+
+    res.json({
+      success: true,
+      data: result.data,
+    });
+  } catch (err) {
+    console.error("Inventory API Error:", err);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch inventory",
     });
   }
 }
@@ -251,5 +272,6 @@ module.exports = {
   deleteDowntime,
   getBatteryBackupAlarms,
   getPingConnectivity,
-  getDeviceAvailability
+  getDeviceAvailability,
+  getDeviceStatus,
 };

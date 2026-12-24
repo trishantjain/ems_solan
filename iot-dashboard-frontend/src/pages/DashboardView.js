@@ -19,8 +19,14 @@ import { getFormattedDateTime } from "../utils/date.js";
 import { API } from "../config/api.js";
 import PasswordPrompt from "../components/PasswordPrompt.jsx";
 import { useNavigate } from "react-router-dom";
+import OTPPrompt from "../components/OTPPrompt.jsx";
 
 const STALE_THRESHOLD_MS = 30000; // 30 seconds
+const LIVE_LOG_LIMIT = 800;
+const OLD_READINGS_FETCH_INTERVAL = 5000;
+const DEVICE_STATUS_FETCH_INTERVAL = 5000;
+const READINGS_FETCH_INTERVAL = 5000;
+const SNAPSHOT_FETCH_INTERVAL = 240000;
 
 const LOG_STORAGE_KEY = "tt.logsByMac.v1";
 const { LOG_RESET_MS, MAX_LOGS_PER_DEVICE } = LOG_CONSTANTS; // 1 hour
@@ -29,6 +35,8 @@ const { LOG_RESET_MS, MAX_LOGS_PER_DEVICE } = LOG_CONSTANTS; // 1 hour
 // const LOG_THROTTLE_MS = 5000; // log at most once per 5 seconds per device
 const EMPTY_LOGS = [];
 
+const USE_NEW_READING_LOGIC = true;
+
 const PAPI = "/api";
 // const PAPI = "/api/";
 
@@ -36,7 +44,9 @@ function DashboardView() {
   const navigate = useNavigate();
   const role = localStorage.getItem("role");
 
+  // NEW: Latest reading of the currently selected device
   const [readings, setReadings] = useState([]);
+  const [selectedReading, setSelectedReading] = useState(null);
 
   // eslint-disable-next-line
   const [devices, setDevices] = useState([]);
@@ -49,32 +59,44 @@ function DashboardView() {
   const [selectedImage, setSelectedImage] = useState(null);
   const [selectedDevice, setSelectedDevice] = useState("");
 
-  const [dashboardMode, setDashboardMode] = useState("monitoring");
-
-  const selectedMacRef = useRef("");
-  // const deviceStatusRef = useRef({});
-
-  const [deviceStatusMap, setDeviceStatusMap] = useState({});
+  // const [dashboardMode, setDashboardMode] = useState("monitoring");
 
   const [statusFilter, setStatusFilter] = useState("all");
   const [searchTerm, setSearchTerm] = useState("");
   const [loadingDevices, setLoadingDevices] = useState(true);
-  const hasLoadedOnceRef = useRef(false);
   const [showOpenPasswordPrompt, setShowOpenPasswordPrompt] = useState(false);
+  const [showOTPPrompt, setShowOTPPrompt] = useState(false);
+  const [deviceStatusMap, setDeviceStatusMap] = useState({});
 
   const [rackTimer, setRackTimer] = useState(0);
   const [logTimer, setLogTimer] = useState(0);
+
+  const [autoScroll, setAutoScroll] = useState(true);
+  const [alarmToggle, setAlarmToggle] = useState(false);
+
+  // const deviceStatusRef = useRef({});
+  const selectedMacRef = useRef("");
+
+  // NEW: Prevent duplicate live logs
+  const lastLoggedReadingRef = useRef({});
+  const hasLoadedOnceRef = useRef(false);
 
   useEffect(() => {
     selectedMacRef.current = selectedMac;
   }, [selectedMac]);
 
-  const [alarmToggle, setAlarmToggle] = useState(false);
-
   // LOGS
   const lastResetAtRef = useRef(Date.now());
-  const lastAlarmLogAtByMacRef = useRef({});
+  // const lastAlarmLogAtByMacRef = useRef({});
   const latestReadingsByMacRef = useRef({});
+  const mapRef = useRef(null);
+  // const isFetchingRef = useRef(false); // TIMING TESTING
+
+  // const _viewportRef = useRef(null);
+  const lastScrollTopRef = useRef(0);
+  const bottomRef = useRef(null);
+  const persistTimerRef = useRef(null);
+  const prevReadingsRef = useRef([]);
 
   /**
    * Reads and parses logs from localStorage with age validation
@@ -94,10 +116,13 @@ function DashboardView() {
     try {
       // Reading from local storage
       const raw = window?.localStorage?.getItem(LOG_STORAGE_KEY);
+
       if (!raw) return {};
+
       // Parsing JSON
       const parsed = JSON.parse(raw);
       const lastResetAt = Number(parsed?.lastResetAt || 0);
+
       // Logs by ip
       const stored = parsed?.logsByMac;
 
@@ -133,7 +158,9 @@ function DashboardView() {
     }
   };
 
-  const [logsByMac, setLogsByMac] = useState(() => readLogsLocalStorage());
+  const [logsByMac, setLogsByMac] = useState(() =>
+    USE_NEW_READING_LOGIC ? {} : readLogsLocalStorage(),
+  );
 
   // STORING LOG OF SELECTED DEVICE
   const currentLogs = useMemo(
@@ -141,16 +168,8 @@ function DashboardView() {
     [logsByMac, selectedMac],
   );
 
-  // const _viewportRef = useRef(null);
-  const lastScrollTopRef = useRef(0);
-  const bottomRef = useRef(null);
-  const [autoScroll, setAutoScroll] = useState(true);
-  const persistTimerRef = useRef(null);
-
   //Map and marker refs
-  const mapRef = useRef(null);
   // const markerRefs = useRef({});
-  const isFetchingRef = useRef(false); // TIMING TESTING
 
   // const latestReadingsByMac = {};
   // readings.forEach((r) => {
@@ -163,8 +182,10 @@ function DashboardView() {
   // In this code 'latestReadingsByMac' this only computed only when readings change
   const latestReadingsByMac = useMemo(() => {
     const map = {};
+
     for (const r of readings) {
       const existing = map[r.ip];
+
       if (!existing || new Date(r.timestamp) > new Date(existing.timestamp)) {
         map[r.ip] = r;
       }
@@ -210,22 +231,299 @@ function DashboardView() {
 
   // const selectedDeviceMeta = deviceMeta.find((d) => d.ip === selectedMac);
   // const latestReading = readings.find((r) => r.ip === selectedMac);
-  const latestReading = latestReadingsByMac[selectedMac];
+  const latestReading = USE_NEW_READING_LOGIC
+    ? selectedReading
+    : latestReadingsByMac[selectedMac];
 
-  // UseEffect for fetching Data
+  // FETCHING DATA EVERY 5 SECONDS
+  // useEffect(() => {
+  //   const interval = setInterval(fetchData, 5000);
+
+  //   fetchData();
+
+  //   return () => {
+  //     clearInterval(interval);
+  //   };
+  // }, []);
+
+  // LEGACY READINGS API - FALLBACK ONLY
   useEffect(() => {
-    // console.log('🚨Starting data fetch interval (5s)🚨');
-    const interval = setInterval(fetchData, 5000);
+    if (USE_NEW_READING_LOGIC) return;
 
-    fetchData();
+    let isFetching = false;
 
-    // console.log('🚨Fetching Data🚨')
-    // return () => clearInterval(interval);
+    const fetchLegacyReadings = async () => {
+      if (isFetching) return;
+
+      isFetching = true;
+
+      try {
+        const response = await fetch(`${PAPI}/${API.readings}`);
+
+        if (!response.ok) return;
+
+        let readingsData = await response.json();
+
+        readingsData = Array.isArray(readingsData) ? readingsData : [];
+
+        const isSame =
+          prevReadingsRef.current.length === readingsData.length &&
+          readingsData.every((reading) => {
+            const previous = prevReadingsRef.current.find(
+              (item) => item.ip === reading.ip,
+            );
+
+            return previous && previous.timestamp === reading.timestamp;
+          });
+
+        if (isSame) return;
+
+        setReadings(readingsData);
+        setRackTimer(0);
+
+        prevReadingsRef.current = readingsData;
+
+        const ip = selectedMacRef.current;
+
+        if (ip) {
+          const reading = readingsData.find((item) => item.ip === ip);
+
+          if (reading) {
+            const alarmResult = alarmComputation(reading, thresholds);
+
+            const entry = `[${new Date().toLocaleTimeString()}] [${ip}] ${alarmResult.alarms.join("| ")}`;
+
+            setLogsByMac((prev) => {
+              const previousLogs = prev[ip] || [];
+
+              return {
+                ...prev,
+                [ip]: [...previousLogs, entry].slice(-MAX_LOGS_PER_DEVICE),
+              };
+            });
+
+            setLogTimer(0);
+          }
+        }
+      } catch (error) {
+        console.error("Legacy readings error:", error);
+      } finally {
+        isFetching = false;
+      }
+    };
+
+    fetchLegacyReadings();
+
+    const interval = setInterval(
+      fetchLegacyReadings,
+      OLD_READINGS_FETCH_INTERVAL,
+    );
+
+    return () => clearInterval(interval);
+  }, []);
+
+  // FETCH DEVICE METADATA ON COMPONENT MOUNT
+  useEffect(() => {
+    const controller = new AbortController();
+
+    const fetchDeviceMetadata = async () => {
+      try {
+        const response = await fetch(`${PAPI}/${API.deviceInfo}`, {
+          signal: controller.signal,
+        });
+
+        if (!response.ok) {
+          throw new Error(`Device metadata API failed: ${response.status}`);
+        }
+
+        const metadata = await response.json();
+
+        setDeviceMeta(Array.isArray(metadata) ? metadata : []);
+      } catch (error) {
+        if (error.name !== "AbortError") {
+          console.error("Device metadata error:", error);
+        }
+      } finally {
+        if (!controller.signal.aborted && !hasLoadedOnceRef.current) {
+          setLoadingDevices(false);
+          hasLoadedOnceRef.current = true;
+        }
+      }
+    };
+
+    fetchDeviceMetadata();
+
+    return () => controller.abort();
+  }, []);
+
+  // FETCH DEVICE STATUS EVERY 5 SECONDS
+  useEffect(() => {
+    let isFetching = false;
+    let isActive = true;
+
+    const fetchDeviceStatus = async () => {
+      if (isFetching || !isActive) return;
+
+      isFetching = true;
+
+      try {
+        const response = await fetch(`${PAPI}/${API.deviceStatus}`);
+
+        if (!response.ok) {
+          throw new Error(`Device status API failed: ${response.status}`);
+        }
+
+        const statusPayload = await response.json();
+        const statusDevices = statusPayload?.data?.devices;
+
+        if (statusPayload?.success === true && Array.isArray(statusDevices)) {
+          const nextStatusMap = {};
+
+          for (const device of statusDevices) {
+            const ip = String(device.ip || "").trim();
+
+            if (!ip) continue;
+
+            nextStatusMap[ip] = device.dashboardStatus || "disconnected";
+          }
+
+          if (isActive) {
+            setDeviceStatusMap(nextStatusMap);
+          }
+        } else {
+          console.error("Invalid device status API response:", statusPayload);
+        }
+      } catch (error) {
+        if (isActive) {
+          console.error("Device status error:", error);
+        }
+      } finally {
+        isFetching = false;
+      }
+    };
+
+    fetchDeviceStatus();
+
+    const interval = setInterval(
+      fetchDeviceStatus,
+      DEVICE_STATUS_FETCH_INTERVAL,
+    );
+
     return () => {
-      // console.log('🛑Clearing data fetch interval');
+      isActive = false;
       clearInterval(interval);
     };
   }, []);
+
+  // NEW: FETCH ONLY THE SELECTED DEVICE'S LATEST READING
+  useEffect(() => {
+    if (!USE_NEW_READING_LOGIC) return;
+
+    if (!selectedMac) {
+      setSelectedReading(null);
+      return;
+    }
+
+    setSelectedReading(null);
+
+    const controller = new AbortController();
+    let isFetching = false;
+
+    const fetchSelectedReading = async () => {
+      if (isFetching) return;
+
+      isFetching = true;
+
+      try {
+        const ip = String(selectedMac).trim();
+
+        const response = await fetch(
+          `${PAPI}/device/${encodeURIComponent(ip)}`,
+          { signal: controller.signal },
+        );
+
+        if (response.status === 404) {
+          setSelectedReading(null);
+          return;
+        }
+
+        if (!response.ok) {
+          throw new Error(
+            `Failed to fetch reading for ${ip}: ${response.status}`,
+          );
+        }
+
+        const readingData = await response.json();
+
+        // Validate that the response belongs to the selected device
+        if (
+          String(readingData?.ip || "")
+            .trim()
+            .toLowerCase() !== ip.toLowerCase()
+        ) {
+          return;
+        }
+
+        setSelectedReading(readingData);
+
+        // Use MongoDB ID where available; otherwise use timestamp
+        const readingKey = String(
+          readingData._id || readingData.timestamp || "",
+        );
+
+        // Do not generate duplicate logs for the same reading
+        if (!readingKey) {
+          console.warn("Reading has no ID or timestamp:", readingData);
+          return;
+        }
+
+        if (lastLoggedReadingRef.current[ip] === readingKey) {
+          return;
+        }
+
+        lastLoggedReadingRef.current[ip] = readingKey;
+
+        // Reset rack timer when a genuinely new reading arrives
+        setRackTimer(0);
+
+        // Generate alarm descriptions using existing function
+        const alarmResult = alarmComputation(readingData, thresholds);
+
+        const entry = `[${new Date().toLocaleTimeString()}] [${ip}] ${alarmResult.alarms.join(
+          "| ",
+        )}`;
+
+        // Keep a maximum of 800 logs per device
+        setLogsByMac((prev) => {
+          const previousLogs = prev[ip] || [];
+
+          const nextLogs = [...previousLogs, entry].slice(-LIVE_LOG_LIMIT);
+
+          return {
+            ...prev,
+            [ip]: nextLogs,
+          };
+        });
+
+        setLogTimer(0);
+      } catch (error) {
+        if (error.name !== "AbortError") {
+          console.error("Selected device reading error:", error);
+        }
+      } finally {
+        isFetching = false;
+      }
+    };
+
+    fetchSelectedReading();
+
+    const interval = setInterval(fetchSelectedReading, READINGS_FETCH_INTERVAL);
+
+    return () => {
+      controller.abort();
+      clearInterval(interval);
+    };
+  }, [selectedMac]);
 
   // 🔄 Auto-focus map on selected device
   useEffect(() => {
@@ -240,169 +538,258 @@ function DashboardView() {
     }
   }, [selectedMac, deviceMeta]);
 
-  // useEffect(() => {
-  //   const iframe = document.querySelector(".camera-iframe");
-  //   if (iframe) {
-  //     iframe.style.transform = `scale(${zoom}) rotate(${rotation}deg)`;
+  // function shallowEqualDevices(a, b) {
+  //   if (a === b) return true;
+  //   if (!a || !b) return false;
+  //   if (a.length !== b.length) return false;
+
+  //   for (let i = 0; i < a.length; i++) {
+  //     if (a[i].ip !== b[i].ip) return false;
   //   }
-  // }, [zoom, rotation]);
-
-  function shallowEqualDevices(a, b) {
-    if (a === b) return true;
-    if (!a || !b) return false;
-    if (a.length !== b.length) return false;
-
-    for (let i = 0; i < a.length; i++) {
-      if (a[i].ip !== b[i].ip) return false;
-    }
-    return true;
-  }
-
-  const prevReadingsRef = useRef([]);
+  //   return true;
+  // }
 
   // FETCH DATA
-  const fetchData = async () => {
-    if (isFetchingRef.current) {
-      console.warn("⚠️ Previous fetch still running");
-      return;
-    }
+  // const fetchData = async () => {
+  //   if (isFetchingRef.current) {
+  //     console.warn("⚠️ Previous fetch still running");
+  //     return;
+  //   }
 
-    isFetchingRef.current = true;
+  //   isFetchingRef.current = true;
 
-    try {
-      if (!hasLoadedOnceRef.current) {
-        setLoadingDevices(true);
-      }
+  //   try {
+  //     if (!hasLoadedOnceRef.current) {
+  //       setLoadingDevices(true);
+  //     }
 
-      const timedFetch = async (name, url) => {
-        const start = performance.now();
+  //     const timedFetch = async (name, url) => {
+  //       const start = performance.now();
 
-        const res = await fetch(url);
+  //       const res = await fetch(url);
 
-        console.log(`${name}: ${(performance.now() - start).toFixed(1)} ms`);
+  //       console.log(`${name}: ${(performance.now() - start).toFixed(1)} ms`);
 
-        return res;
-      };
+  //       return res;
+  //     };
 
-      const [readingsRes, devicesRes, deviceMetaRes] = await Promise.allSettled(
-        [
-          timedFetch("readings", `${PAPI}/${API.readings}`),
-          timedFetch("allDevices", `${PAPI}/${API.allDevices}`),
-          timedFetch("deviceInfo", `${PAPI}/${API.deviceInfo}`),
-        ],
-      );
+  //     // const [readingsRes, devicesRes, deviceMetaRes] = await Promise.allSettled(
+  //     //   [
+  //     //     timedFetch("readings", `${PAPI}/${API.readings}`),
+  //     //     timedFetch("allDevices", `${PAPI}/${API.allDevices}`),
+  //     //     timedFetch("deviceInfo", `${PAPI}/${API.deviceInfo}`),
+  //     //   ],
+  //     // );
 
-      // const [readingsRes, devicesRes, deviceMetaRes] = await Promise.allSettled([
-      //   fetch(`${PAPI}/${API.readings}`),
-      //   fetch(`${PAPI}/${API.allDevices}`),
-      //   fetch(`${PAPI}/${API.deviceInfo}`),
-      // ]);
+  //     // const [readingsRes, devicesRes, deviceMetaRes, deviceStatusRes] =
+  //     //   await Promise.allSettled([
+  //     //     timedFetch("readings", `${PAPI}/${API.readings}`),
+  //     //     timedFetch("allDevices", `${PAPI}/${API.allDevices}`),
+  //     //     timedFetch("deviceInfo", `${PAPI}/${API.deviceInfo}`),
+  //     //     timedFetch("deviceStatus", `${PAPI}/${API.deviceStatus}`),
+  //     //   ]);
 
-      // if (readingsRes.status === "fulfilled" && readingsRes.value.ok) {
-      //   const readingsData = await readingsRes.value.json();
-      //   setReadings(Array.isArray(readingsData) ? readingsData : []);
-      // }
-      let readingsData = [];
+  //     const [devicesRes, deviceMetaRes, deviceStatusRes] =
+  //       await Promise.allSettled([
+  //         timedFetch("allDevices", `${PAPI}/${API.allDevices}`),
+  //         timedFetch("deviceInfo", `${PAPI}/${API.deviceInfo}`),
+  //         timedFetch("deviceStatus", `${PAPI}/${API.deviceStatus}`),
+  //       ]);
 
-      if (readingsRes.status === "fulfilled" && readingsRes.value.ok) {
-        const data = await readingsRes.value.json();
-        readingsData = Array.isArray(data) ? data : [];
+  //     // const [readingsRes, devicesRes, deviceMetaRes] = await Promise.allSettled([
+  //     //   fetch(`${PAPI}/${API.readings}`),
+  //     //   fetch(`${PAPI}/${API.allDevices}`),
+  //     //   fetch(`${PAPI}/${API.deviceInfo}`),
+  //     // ]);
 
-        const isSame =
-          prevReadingsRef.current.length === readingsData.length &&
-          readingsData.every((r) => {
-            const prev = prevReadingsRef.current.find((p) => p.ip === r.ip);
-            return prev && prev.timestamp === r.timestamp;
-          });
+  //     // if (readingsRes.status === "fulfilled" && readingsRes.value.ok) {
+  //     //   const readingsData = await readingsRes.value.json();
+  //     //   setReadings(Array.isArray(readingsData) ? readingsData : []);
+  //     // }
 
-        console.log("FETCH TIME:", new Date().toLocaleTimeString());
-        // console.log("IS SAME DATA:", isSame);
+  //     // OLD IMPLEMENTATION - KEEP AS FALLBACK
+  //     if (!USE_NEW_READING_LOGIC) {
+  //       const readingsRes = await timedFetch(
+  //         "readings",
+  //         `${PAPI}/${API.readings}`,
+  //       );
 
-        if (!isSame) {
-          // console.log("✅ NEW DATA ARRIVED");
+  //       let readingsData = [];
 
-          setReadings(readingsData);
-          setRackTimer(0);
-          prevReadingsRef.current = readingsData;
+  //       if (readingsRes.ok) {
+  //         readingsData = await readingsRes.json();
 
-          // 🔥 ADD THIS BLOCK (LOGGING HERE)
-          const ip = selectedMacRef.current;
-          if (ip) {
-            const reading = readingsData.find((r) => r.ip === ip);
-            if (reading) {
-              const alarmResult = alarmComputation(reading, thresholds);
+  //         readingsData = Array.isArray(readingsData) ? readingsData : [];
 
-              const entry = `[${new Date().toLocaleTimeString()}] [${ip}] ${alarmResult.alarms.join("| ")}`;
+  //         const isSame =
+  //           prevReadingsRef.current.length === readingsData.length &&
+  //           readingsData.every((r) => {
+  //             const prev = prevReadingsRef.current.find((p) => p.ip === r.ip);
 
-              setLogsByMac((prev) => {
-                const prevLogs = prev[ip] || [];
-                const nextLogs = [...prevLogs, entry].slice(
-                  -MAX_LOGS_PER_DEVICE,
-                );
+  //             return prev && prev.timestamp === r.timestamp;
+  //           });
 
-                return {
-                  ...prev,
-                  [ip]: nextLogs,
-                };
-              });
+  //         if (!isSame) {
+  //           setReadings(readingsData);
+  //           setRackTimer(0);
 
-              setLogTimer(0);
-            }
-          }
-        } else {
-          console.log("❌ SAME DATA (NO UPDATE)");
-        }
+  //           prevReadingsRef.current = readingsData;
 
-        // safe logging
-        // console.log("DATA:", readingsData.map(r => ({
-        //   ip: r.ip,
-        //   ts: r.timestamp,
-        //   temp: r.insideTemperature,
-        //   ip: r.ip,
-        //   fan1Status: r.fan1Status,
-        //   fan2Status: r.fan2Status,
-        //   fan3Status: r.fan3Status,
-        //   fan4Status: r.fan4Status,
-        //   fan5Status: r.fan5Status,
-        //   fan6Status: r.fan6Status,
-        //   fanLevel1Running: r.fanLevel1Running,
-        //   fanLevel2Running: r.fanLevel2Running,
-        //   fanLevel3Running: r.fanLevel3Running,
-        //   fanLevel4Running: r.fanLevel4Running
-        // })));
-      }
+  //           // OLD LIVE LOG GENERATION
+  //           const ip = selectedMacRef.current;
 
-      if (devicesRes.status === "fulfilled" && devicesRes.value.ok) {
-        const devicesData = await devicesRes.value.json();
-        setDevices(Array.isArray(devicesData) ? devicesData : []);
-      }
+  //           if (ip) {
+  //             const reading = readingsData.find((r) => r.ip === ip);
 
-      if (deviceMetaRes.status === "fulfilled" && deviceMetaRes.value.ok) {
-        const metadata = await deviceMetaRes.value.json();
+  //             if (reading) {
+  //               const alarmResult = alarmComputation(reading, thresholds);
 
-        setDeviceMeta((prev) => {
-          const next = Array.isArray(metadata) ? metadata : [];
+  //               const entry = `[${new Date().toLocaleTimeString()}] [${ip}] ${alarmResult.alarms.join("| ")}`;
 
-          if (shallowEqualDevices(prev, next)) {
-            return prev;
-          }
-          return next;
-        });
-      }
+  //               setLogsByMac((prev) => {
+  //                 const prevLogs = prev[ip] || [];
 
-      // setRackTimer(0);
-      // console.log("readingData", readingsData);
-    } catch (err) {
-      console.error("❌Error fetching data:", err);
-    } finally {
-      isFetchingRef.current = false;
+  //                 const nextLogs = [...prevLogs, entry].slice(
+  //                   -MAX_LOGS_PER_DEVICE,
+  //                 );
 
-      if (!hasLoadedOnceRef.current) {
-        setLoadingDevices(false);
-        hasLoadedOnceRef.current = true;
-      }
-    }
-  };
+  //                 return {
+  //                   ...prev,
+  //                   [ip]: nextLogs,
+  //                 };
+  //               });
+
+  //               setLogTimer(0);
+  //             }
+  //           }
+  //         }
+  //       }
+  //     }
+
+  //     let readingsData = [];
+
+  //     // if (readingsRes.status === "fulfilled" && readingsRes.value.ok) {
+  //     //   const data = await readingsRes.value.json();
+  //     //   readingsData = Array.isArray(data) ? data : [];
+
+  //     //   const isSame =
+  //     //     prevReadingsRef.current.length === readingsData.length &&
+  //     //     readingsData.every((r) => {
+  //     //       const prev = prevReadingsRef.current.find((p) => p.ip === r.ip);
+  //     //       return prev && prev.timestamp === r.timestamp;
+  //     //     });
+
+  //     //   console.log("FETCH TIME:", new Date().toLocaleTimeString());
+  //     //   // console.log("IS SAME DATA:", isSame);
+
+  //     //   if (!isSame) {
+  //     //     // console.log("✅ NEW DATA ARRIVED");
+
+  //     //     setReadings(readingsData);
+  //     //     setRackTimer(0);
+  //     //     prevReadingsRef.current = readingsData;
+
+  //     //     // 🔥 ADD THIS BLOCK (LOGGING HERE)
+  //     //     const ip = selectedMacRef.current;
+  //     //     if (ip) {
+  //     //       const reading = readingsData.find((r) => r.ip === ip);
+  //     //       if (reading) {
+  //     //         const alarmResult = alarmComputation(reading, thresholds);
+
+  //     //         const entry = `[${new Date().toLocaleTimeString()}] [${ip}] ${alarmResult.alarms.join("| ")}`;
+
+  //     //         setLogsByMac((prev) => {
+  //     //           const prevLogs = prev[ip] || [];
+  //     //           const nextLogs = [...prevLogs, entry].slice(
+  //     //             -MAX_LOGS_PER_DEVICE,
+  //     //           );
+
+  //     //           return {
+  //     //             ...prev,
+  //     //             [ip]: nextLogs,
+  //     //           };
+  //     //         });
+
+  //     //         setLogTimer(0);
+  //     //       }
+  //     //     }
+  //     //   } else {
+  //     //     console.log("❌ SAME DATA (NO UPDATE)");
+  //     //   }
+
+  //     //   // safe logging
+  //     //   // console.log("DATA:", readingsData.map(r => ({
+  //     //   //   ip: r.ip,
+  //     //   //   ts: r.timestamp,
+  //     //   //   temp: r.insideTemperature,
+  //     //   //   ip: r.ip,
+  //     //   //   fan1Status: r.fan1Status,
+  //     //   //   fan2Status: r.fan2Status,
+  //     //   //   fan3Status: r.fan3Status,
+  //     //   //   fan4Status: r.fan4Status,
+  //     //   //   fan5Status: r.fan5Status,
+  //     //   //   fan6Status: r.fan6Status,
+  //     //   //   fanLevel1Running: r.fanLevel1Running,
+  //     //   //   fanLevel2Running: r.fanLevel2Running,
+  //     //   //   fanLevel3Running: r.fanLevel3Running,
+  //     //   //   fanLevel4Running: r.fanLevel4Running
+  //     //   // })));
+  //     // }
+
+  //     if (devicesRes.status === "fulfilled" && devicesRes.value.ok) {
+  //       const devicesData = await devicesRes.value.json();
+  //       setDevices(Array.isArray(devicesData) ? devicesData : []);
+  //     }
+
+  //     if (deviceMetaRes.status === "fulfilled" && deviceMetaRes.value.ok) {
+  //       const metadata = await deviceMetaRes.value.json();
+
+  //       setDeviceMeta((prev) => {
+  //         const next = Array.isArray(metadata) ? metadata : [];
+
+  //         if (shallowEqualDevices(prev, next)) {
+  //           return prev;
+  //         }
+  //         return next;
+  //       });
+  //     }
+
+  //     if (deviceStatusRes.status === "fulfilled" && deviceStatusRes.value.ok) {
+  //       const statusPayload = await deviceStatusRes.value.json();
+  //       const statusDevices = statusPayload?.data?.devices;
+
+  //       if (statusPayload?.success === true && Array.isArray(statusDevices)) {
+  //         const nextStatusMap = {};
+
+  //         for (const device of statusDevices) {
+  //           const ip = String(device.ip || "").trim();
+
+  //           if (!ip) continue;
+
+  //           nextStatusMap[ip] = device.dashboardStatus || "disconnected";
+  //         }
+
+  //         setDeviceStatusMap(nextStatusMap);
+  //       } else {
+  //         console.error("Invalid device status API response:", statusPayload);
+  //       }
+  //     } else {
+  //       console.error("Failed to fetch backend device status");
+  //     }
+
+  //     // setRackTimer(0);
+  //     // console.log("readingData", readingsData);
+  //   } catch (err) {
+  //     console.error("❌Error fetching data:", err);
+  //   } finally {
+  //     isFetchingRef.current = false;
+
+  //     if (!hasLoadedOnceRef.current) {
+  //       setLoadingDevices(false);
+  //       hasLoadedOnceRef.current = true;
+  //     }
+  //   }
+  // };
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -439,6 +826,7 @@ function DashboardView() {
     }
   };
 
+  // SENDING COMMAND TO DEVICE
   const sendCommand = async (cmdToSend) => {
     if (!selectedMac || !cmdToSend) {
       setStatus("Please select a device and enter a command.");
@@ -458,6 +846,7 @@ function DashboardView() {
     }
   };
 
+  // FAN BUTTON CLICK HANDLING
   const handleFanClick = (level) => {
     // const isActive = activeFanBtns.includes(level);
     const isActive =
@@ -494,7 +883,7 @@ function DashboardView() {
     }
   };
 
-  // New code for Open Lock (using Sweetalert2)
+  // OPEN LOCK (using Sweetalert2)
   const handleOpenLock = async () => {
     const { value: password } = await swal.fire({
       title: "Enter Admin password",
@@ -524,6 +913,7 @@ function DashboardView() {
     }
   };
 
+  // RESET LOCK BUTTON
   const handleResetLock = () => {
     const pwd = window.prompt("Enter admin password to reset lock:");
     if (pwd === ADMIN_PASSWORD) {
@@ -548,6 +938,32 @@ function DashboardView() {
   // Function: RESETTING PASSWORD ATTEMPT
   const openPassword = () => {
     setShowOpenPasswordPrompt(true);
+  };
+
+  const otp = "123456";
+  const timeToLive = "03";
+
+  // Function: SENDING OTP TO OPEN LOCK
+  const sendOTP = async (mobileNumber, smsGateIP) => {
+    console.log("Sending OTP api")
+    try {
+      const res = await fetch(`/${API.send_otp}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ip: selectedMac, mobileNumber,smsgateip: "192.168.1.9" }),
+      });
+      const data = await res.json();
+      setStatus(data.message);
+
+      console.log("OTP sent")
+
+      setShowOTPPrompt(false)
+    } catch (error) {
+      console.error("Command error:", error);
+      setStatus("Error sending command");
+    }
+
+    // sendCommand(`%L00RO${otp}${timeToLive}${getFormattedDateTime()}$`);
   };
 
   const handleOpenPasswordSubmit = (password) => {
@@ -605,47 +1021,6 @@ function DashboardView() {
     };
   }
 
-  function computeColor(reading, staleThresholdMs) {
-    if (!reading?.timestamp) return "disconnected";
-
-    const age = Date.now() - new Date(reading.timestamp).getTime();
-
-    // IF READING NOT RECEIVED FOR MORE THAN STALE SECONDS THAN 'DISCONNECTED'
-    if (age > staleThresholdMs) {
-      return "disconnected";
-    }
-
-    // STATUS ALARMS
-    const hasStatusAlarm =
-      reading.fireAlarm ||
-      reading.waterLeakage ||
-      reading.waterLogging ||
-      reading.lockStatus === "OPEN" ||
-      reading.doorStatus === "OPEN" ||
-      [1, 2, 3].includes(reading.password) ||
-      reading.mainStatus === 0 ||
-      reading.rectStatus === 0 ||
-      reading.inveStatus === 0 ||
-      reading.overStatus === 0 ||
-      reading.mptStatus === 0 ||
-      reading.mosfStatus === 0;
-
-    if (hasStatusAlarm) return "status-alarm";
-
-    // GAUGE ALARMS
-    const hasGaugeAlarm =
-      reading.insideTemperatureAlarm ||
-      reading.outsideTemperatureAlarm ||
-      reading.humidityAlarm ||
-      reading.inputVoltageAlarm ||
-      reading.outputVoltageAlarm ||
-      reading.batteryBackupAlarm;
-
-    if (hasGaugeAlarm) return "gauge-alarm";
-
-    return "connected";
-  }
-
   const handleLogout = () => {
     localStorage.removeItem("token");
     localStorage.removeItem("role");
@@ -653,70 +1028,26 @@ function DashboardView() {
   };
 
   // DEVICE STATUS COMPUTATION FOR MAP & DEVICE PANEL
-  useEffect(() => {
-    // const now = Date.now();
-    // STORING CURRENT DEVICES STATUS
-    // const prevMap = deviceStatusRef.current;
-    // const nextMap = {};
+  // useEffect(() => {
+  //   setDeviceStatusMap((prev) => {
+  //     let hasChange = false;
+  //     const updated = { ...prev };
 
-    // let changed = false;
+  //     for (const device of deviceMeta) {
+  //       const ip = device.ip;
+  //       const reading = latestReadingsByMac[ip];
 
-    // // const nextStatusMap = {};
-    // // let hasAnyChange = false;
+  //       const newStatus = computeColor(reading, STALE_THRESHOLD_MS);
 
-    // for (const device of deviceMeta) {
-    //   const ip = device.ip;
-    //   const reading = latestReadingsByMac[ip];
+  //       if (prev[ip] !== newStatus) {
+  //         updated[ip] = newStatus;
+  //         hasChange = true;
+  //       }
+  //     }
 
-    //   // COMPUTING DEVICE STATUS
-    //   const newStatus = computeColor(reading, STALE_THRESHOLD_MS);
-    //   nextMap[ip] = newStatus;
-
-    //   // CHECKING PREVIOUS AND CURRENT DEVICE STATUS
-    //   if (prevMap[ip] !== newStatus) {
-    //     changed = true;
-    //   }
-    // }
-
-    // // if (changed) {
-    // //   const prevKeys = Object.keys(prevMap);
-    // //   const nextKeys = Object.keys(nextMap);
-    // //   if (prevKeys.length !== nextKeys.length) {
-    // //     changed = true;
-    // //   }
-    // // }
-
-    // if (changed) {
-    //   deviceStatusRef.current = nextMap;
-    //   // setDeviceStatusMap(nextMap);
-
-    //   setDeviceStatusMap(prev => {
-    //     if (JSON.stringify(prev) === JSON.stringify(nextMap)) {
-    //       return prev; // ❌ no re-render
-    //     }
-    //     return nextMap; // ✅ only update if changed
-    //   });
-    // }
-
-    setDeviceStatusMap((prev) => {
-      let hasChange = false;
-      const updated = { ...prev };
-
-      for (const device of deviceMeta) {
-        const ip = device.ip;
-        const reading = latestReadingsByMac[ip];
-
-        const newStatus = computeColor(reading, STALE_THRESHOLD_MS);
-
-        if (prev[ip] !== newStatus) {
-          updated[ip] = newStatus;
-          hasChange = true;
-        }
-      }
-
-      return hasChange ? updated : prev;
-    });
-  }, [deviceMeta, latestReadingsByMac]);
+  //     return hasChange ? updated : prev;
+  //   });
+  // }, [deviceMeta, latestReadingsByMac]);
 
   // STORING LOGS BASED ON SELECTED MAC
   useEffect(() => {
@@ -797,6 +1128,8 @@ function DashboardView() {
 
   //* STOPPING LOGS FROM DELETING AT REFRESH
   useEffect(() => {
+    if (USE_NEW_READING_LOGIC) return;
+
     if (persistTimerRef.current) {
       clearTimeout(persistTimerRef.current);
     }
@@ -813,6 +1146,8 @@ function DashboardView() {
 
   // RESETTING LOGS AFTER EVERY 1 HOUR
   useEffect(() => {
+    if (USE_NEW_READING_LOGIC) return;
+
     // Reseting Logs after every 1 hour
     const logTimer = setInterval(() => {
       lastResetAtRef.current = Date.now();
@@ -863,57 +1198,7 @@ function DashboardView() {
     lastScrollTopRef.current = currentScrollTop;
   };
 
-  // const toggleFullscreen = () => {
-  //   const iframe = document.querySelector(".camera-iframe");
-  //   if (iframe.requestFullscreen) iframe.requestFullscreen();
-  //   else if (iframe.webkitRequestFullscreen) iframe.webkitRequestFullscreen();
-  //   else if (iframe.msRequestFullscreen) iframe.msRequestFullscreen();
-  // };
-
-  // const zoomIn = () => setZoom((prev) => Math.min(prev + 0.1, 2));
-  // const zoomOut = () => setZoom((prev) => Math.max(prev - 0.1, 1));
-  // const rotateFeed = () => setRotation((prev) => (prev + 90) % 360);
-
-  // const isAlarmActive = (reading) =>
-  //   reading.fireAlarm || reading.waterLeakage || reading.waterLogging || reading.lockStatus === "OPEN" || reading.doorStatus === "OPEN" || [1, 2, 3].includes(reading.password);
-
-  // const CHART_DELAY_MS = 2 * 60 * 1000; // 2 minutes
-  // const chartCutoffTime = Date.now() - CHART_DELAY_MS;
-  // const historicalData = readings
-
-  //   .filter((r) => r.ip === selectedMac && r.timestamp)
-  //   .sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp)) // oldest to latest
-  //   .slice(-15)
-  //   .map((r) => {
-  //     const d = new Date(r.timestamp);
-
-  //     return {
-  //       time:
-  //         `${d.getHours().toString().padStart(2, "0")}:` +
-  //         `${d.getMinutes().toString().padStart(2, "0")}:` +
-  //         `${d.getSeconds().toString().padStart(2, "0")}.` +
-  //         `${d.getMilliseconds().toString().padStart(3, "0")}`, // tenths of a second,
-  //       insideTemperature: Number(r.insideTemperature.toFixed(2)),
-  //       outsideTemperature: Number(r.outsideTemperature.toFixed(2)),
-  //       humidity: Number(r.humidity.toFixed(2)),
-  //       inputVoltage: Number(r.inputVoltage.toFixed(2)),
-  //       outputVoltage: Number(r.outputVoltage.toFixed(2)),
-  //       batteryBackup: Number(r.batteryBackup.toFixed(2)),
-  //     }
-  //   });
-
-  // UPDATED FOR TIMING ISSUE TESTING
-  // const historicalData = useMemo(() => {
-  //   return readings
-  //     .filter(r =>
-  //       r.ip === selectedMac &&
-  //       r.timestamp &&
-  //       new Date(r.timestamp).getTime() <= chartCutoffTime
-  //     )
-  //     .sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp))
-  //     .slice(-15);
-  // }, [readings, selectedMac, chartCutoffTime]);
-
+  // FUNCTION FOR FETCHING SNAPSHOTS BY "IP"
   const fetchSnapshots = async (selectedMac) => {
     try {
       if (!selectedMac) return;
@@ -931,7 +1216,9 @@ function DashboardView() {
     }
   };
 
+  // RUNNING SNAPSHOT FETCHING FUNCTION
   useEffect(() => {
+    // Fetching snapshot only when snapshot tab is active
     if (activeTab !== "snapshots" || !selectedMac) return;
 
     fetchSnapshots(selectedMac);
@@ -943,12 +1230,12 @@ function DashboardView() {
 
     const snapshotInterval = setInterval(() => {
       fetchSnapshots(selectedMac);
-    }, 240000); // ✅ Set up timer
+    }, SNAPSHOT_FETCH_INTERVAL); // ✅ Set up timer
 
     return () => clearInterval(snapshotInterval); // ✅ Cleanup
   }, [selectedMac]);
 
-  // Realtime notification when a snapshot is captured (server-sent events)
+  // NOTIFICATION WHEN SNAPSHOT IS CAPTURED (server-sent events)
   useEffect(() => {
     // const baseUrl = API;
     // if (!baseUrl) return;
@@ -1059,6 +1346,11 @@ function DashboardView() {
           />
         )}
 
+        {showOTPPrompt && (
+          <OTPPrompt onSubmit={sendOTP} onCancel={handleOpenPasswordCancel} />
+        )}
+
+        {/* PANEL 1: READINGS PANEL */}
         <div className="panel">
           <div className="rack-header">
             <h2 className="selected-heading">
@@ -1163,7 +1455,7 @@ function DashboardView() {
                   <Gauge
                     label="Input Volt"
                     value={latestReading.inputVoltage.toFixed(2)}
-                    max={100}
+                    max={300}
                     color={
                       latestReading.inputVoltage < thresholds.inputVoltage.min
                         ? "#ec7632"
@@ -1179,7 +1471,7 @@ function DashboardView() {
                   <Gauge
                     label="Output Volt"
                     value={latestReading.outputVoltage.toFixed(2)}
-                    max={100}
+                    max={300}
                     color={
                       latestReading.outputVoltage < thresholds.outputVoltage.min
                         ? "#ec7632"
@@ -1210,8 +1502,8 @@ function DashboardView() {
                   />
                   <Gauge
                     label="Battery %"
-                    value={(latestReading.hupsSOC).toFixed(2)}
-                    max={120}
+                    value={latestReading.hupsSOC.toFixed(2)}
+                    max={100}
                     color={
                       latestReading.batteryBackup <=
                       thresholds.batteryBackup.min
@@ -1224,7 +1516,7 @@ function DashboardView() {
                   />
                   <Gauge
                     label="Battery(Hours)"
-                    value={(latestReading.hupsBatBackup).toFixed(2)}
+                    value={latestReading.hupsBatBackup.toFixed(2)}
                     max={120}
                     color={
                       latestReading.batteryBackup <=
@@ -1416,9 +1708,7 @@ function DashboardView() {
                           onClick={() => handleFanClick(level)}
                         />
                         <div className="fan-label">
-                          {level >= 1 && level <= 4
-                            ? `FG ${level}`
-                            : "NON-CRITICAL LOAD"}
+                          {level >= 1 && level <= 4 ? `FG ${level}` : "NCL"}
                         </div>
                       </div>
                     ))}
@@ -1439,6 +1729,13 @@ function DashboardView() {
                         🔐
                       </button>
                       <div className="fan-label">Open PWD</div>
+                    </div>
+
+                    <div className="fan-light">
+                      <button className="lock-btn" onClick={() => setShowOTPPrompt(true)}>
+                        🔐
+                      </button>
+                      <div className="fan-label">OTP</div>
                     </div>
                   </div>
                   <span>SysId: {selectedMac.slice(8)}</span>
@@ -1563,7 +1860,7 @@ function DashboardView() {
           )}
         </div>
 
-        {/* Panel 2: LOGS */}
+        {/* PANEL 2: LOGS */}
         <div className="panel">
           <div className="flex items-center justify-between mb-2">
             <h2>
@@ -1589,8 +1886,18 @@ function DashboardView() {
             onScroll={handleScroll}
           >
             <div className="log-panel">
-              {Object.keys(logsByMac).length === 0 ? (
+              {/* {Object.keys(logsByMac).length === 0 ? (
                 <p>No logs in last 1 hour</p>
+              ) : (
+                currentLogs.map((line, i) => (
+                  <pre key={i} className="log-line">
+                    {line}
+                  </pre>
+                ))
+              )} */}
+
+              {currentLogs.length === 0 ? (
+                <p>No live logs available for this device</p>
               ) : (
                 currentLogs.map((line, i) => (
                   <pre key={i} className="log-line">

@@ -1,0 +1,144 @@
+name: ems-dev
+
+services:
+  api:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    image: ems-backend:dev
+    command: node server_IP.js
+    env_file:
+      - ./server/.env.development
+    ports:
+      - "192.168.1.6:4000:4000"
+      - "0.0.0.0:5000:5000"
+    volumes:
+      # Incoming, outgoing and alarm logs
+      - ./data:/var/lib/ems
+      
+      # Snapshot files
+      - ./data/snapshots:/var/lib/ems/snap
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+    init: true
+
+  alarm-worker:
+    image: ems-backend:dev
+    command: node workers/alarmLogWorker.js
+    env_file:
+      - ./server/.env.development
+    volumes:
+      # Incoming, outgoing and alarm logs
+      - ./data:/var/lib/ems
+
+      # Snapshot files
+      - ./data/snapshots:/var/lib/ems/snap
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+    init: true
+
+  alarmcomputation-worker:
+    image: ems-backend:dev
+    command: node workers/alarmComputationWorker.js
+    env_file:
+      - ./server/.env.development
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+    init: true
+
+  snapshot-worker:
+    image: ems-backend:dev
+    command: node workers/snapshotWorker.js
+    env_file:
+      - ./server/.env.development
+    volumes:
+      # Incoming, outgoing and alarm logs
+      - ./data:/var/lib/ems
+
+      # Snapshot files
+      - ./data/snapshots:/var/lib/ems/snap
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+    init: true
+
+  log-worker:
+    image: ems-backend:dev
+    command: node workers/IncLogWorker.js
+    env_file:
+      - ./server/.env.development
+    volumes:
+      # Incoming, outgoing and alarm logs
+      - ./data:/var/lib/ems
+
+      # Snapshot files
+      - ./data/snapshots:/var/lib/ems/snap
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+    init: true
+
+  reading-worker:
+    image: ems-backend:dev
+    command: node workers/readingWorker.js
+    env_file:
+      - ./server/.env.development
+    volumes:
+      # Incoming, outgoing and alarm logs
+      - ./data:/var/lib/ems
+      # Snapshot files
+      - ./data/snapshots:/var/lib/ems/snap
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+    init: true
+
+  # ---------------- FRONTEND ----------------
+  frontend:
+    image: ghcr.io/trishantjain/ems-frontend:v1.0.1
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      api:
+        condition: service_started
+
+  # ---------------- SIMULATOR ----------------
+  simulator:
+    image: ghcr.io/trishantjain/ems-simulator:v1.0.3
+    restart: unless-stopped
+    init: true
+    environment:
+      EMS_TCP_HOST: api
+      EMS_TCP_PORT: "4000"
+      TOTAL_DEVICES: "5"
+      SIMULATOR_MODE: random
+    depends_on:
+      api:
+        condition: service_started
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    ports:
+      - "127.0.0.1:5673:5672"
+      - "127.0.0.1:15673:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  rabbitmq-data:

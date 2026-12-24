@@ -1,7 +1,11 @@
 .env
+.env.*
+!.env.example
 node_modules
+
 # Visual Studio workspace/cache
 *.suo
 *.db
 *.vsidx
+
 EXTRAS

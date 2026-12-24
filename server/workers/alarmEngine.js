@@ -1,5 +1,66 @@
-// alarm/alarmEngine.js
+// RETURNS DEVICE HAVE "STATUS", "GAUGE" ALARM OR "DISCONNECTED"
+function getDashboardStatus(deviceStatus, alarms) {
+  // Priority 1: Device disconnected
+  if (
+    deviceStatus === "DOWN" ||
+    alarms.critical.some((alarm) => alarm.category === "disconnected")
+  ) {
+    return "disconnected";
+  }
 
+  const allAlarms = [...alarms.critical, ...alarms.major, ...alarms.minor];
+
+  // Priority 2: Status alarm
+  if (allAlarms.some((alarm) => alarm.category === "status")) {
+    return "status-alarm";
+  }
+
+  // Priority 3: Gauge alarm
+  if (allAlarms.some((alarm) => alarm.category === "gauge")) {
+    return "gauge-alarm";
+  }
+
+  // Priority 4: No alarms
+  return "connected";
+}
+
+const getFireAlarmDetails = (fireAlarm) => {
+  const fireAlarmStates = {
+    0: null,
+
+    1: {
+      alertType: "fireAlarm",
+      value: "fire Alarm",
+      reason: "Fire detected",
+      severity: "critical",
+    },
+
+    2: {
+      alertType: "smokeAlarm",
+      value: "Smoke Alarm",
+      reason: "Smoke detected",
+      severity: "critical",
+    },
+
+    80: {
+      alertType: "smokeWait",
+      value: "Smoke wait Alarm",
+      reason: "Smoke wait condition detected",
+      severity: "minor",
+    },
+
+    81: {
+      alertType: "smokeFireAlarm",
+      value: "Smoke and fire Alarm",
+      reason: "Smoke and fire detected",
+      severity: "critical",
+    },
+  };
+
+  return fireAlarmStates[Number(fireAlarm)] ?? null;
+};
+
+// CATEGORISE THE ALARM ON THE BASIS OF "CRITICAL", "MANOR" & "MINOR"
 function calculateAlarms(reading, thresholds) {
   const alarms = {
     critical: [],
@@ -33,16 +94,35 @@ function calculateAlarms(reading, thresholds) {
   const batteryBackupAlarm =
     reading.batteryBackup < thresholds.batteryBackup.min;
 
+  const hupsSOCAlarm =
+    reading.hupsSOC > thresholds.hupsSOC.max ||
+    reading.hupsSOC < thresholds.hupsSOC.min;
+
+  const hupsBatBackupAlarm = reading.hupsBatBackup < thresholds.hupsBatBackup.min;
+
   // ======================================================
   // CRITICAL ALARMS
   // ======================================================
-  if (reading.fireAlarm) {
+  if (reading.deviceStatus === "DOWN") {
     alarms.critical.push({
-      key: "fireAlarm",
-      value: `Fire Alarm`,
-      reason: "Fire Detected",
-      // title: "Fire Alarm",
+      key: "deviceDown",
+      value: "Device Down",
+      reason: "Device is not responding",
+      category: "disconnected",
       severity: "critical",
+      alertType: true,
+    });
+  }
+
+  const fireAlarmDetails = getFireAlarmDetails(reading.fireAlarm);
+
+  if (fireAlarmDetails) {
+    alarms[fireAlarmDetails.severity].push({
+      key: fireAlarmDetails.alertType,
+      value: fireAlarmDetails.value,
+      reason: fireAlarmDetails.reason,
+      category: "status",
+      severity: fireAlarmDetails.severity,
     });
   }
 
@@ -51,7 +131,7 @@ function calculateAlarms(reading, thresholds) {
       key: "waterLeakage",
       value: `Water Leakage Alarm`,
       reason: "Water Leakage Detected",
-      // title: "Water Leakage Alarm",
+      category: "status",
       severity: "critical",
     });
   }
@@ -61,7 +141,7 @@ function calculateAlarms(reading, thresholds) {
       key: "waterLogging",
       value: `Water Logging Alarm`,
       reason: "Water Logging Detected",
-      // title: "Water Logging Alarm",
+      category: "status",
       severity: "major",
     });
   }
@@ -72,9 +152,9 @@ function calculateAlarms(reading, thresholds) {
   if (insideTemperatureAlarm) {
     alarms.major.push({
       key: "insideTemperature",
-      value: `Inside Temperature Alarm: ${reading.insideTemperature} °C`,
+      value: `Inside Temperature Alarm: ${reading.insideTemperature} Â°C`,
       reason: "Inside Temperature differ from threshold",
-      // title: `Inside Temperature Alarm: ${reading.insideTemperature} °C`,
+      category: "gauge",
       severity: "major",
     });
   }
@@ -82,9 +162,9 @@ function calculateAlarms(reading, thresholds) {
   if (outsideTemperatureAlarm) {
     alarms.major.push({
       key: "outsideTemperature",
-      value: `Outside Temperature Alarm: ${reading.outsideTemperature} °C`,
+      value: `Outside Temperature Alarm: ${reading.outsideTemperature} Â°C`,
       reason: "Outside Temperature differ from threshold",
-      // title: `Outside Temperature Alarm: ${reading.outsideTemperature} °C`,
+      category: "gauge",
       severity: "major",
     });
   }
@@ -94,7 +174,7 @@ function calculateAlarms(reading, thresholds) {
       key: "humidity",
       value: `Humidity Alarm : ${reading.humidity}`,
       reason: "Humidity differ from threshold",
-      // title: `Humidity Alarm : ${reading.humidity}`,
+      category: "gauge",
       severity: "major",
     });
   }
@@ -104,7 +184,7 @@ function calculateAlarms(reading, thresholds) {
       key: "inputVoltage",
       value: `Input Voltage Alarm: ${reading.inputVoltage} Volt.`,
       reason: "Input Voltage differ from threshold",
-      // title: `Input Voltage Alarm: ${reading.inputVoltage} Volt.`,
+      category: "gauge",
       severity: "major",
     });
   }
@@ -114,6 +194,7 @@ function calculateAlarms(reading, thresholds) {
       key: "outputVoltage",
       value: `Output Voltage Alarm: ${reading.outputVoltage} Volt.`,
       reason: "Output Voltage differ from threshold",
+      category: "gauge",
       severity: "major",
     });
   }
@@ -123,6 +204,7 @@ function calculateAlarms(reading, thresholds) {
       key: "batteryBackup",
       value: `Battery Backup Alarm: ${reading.batteryBackup} Volt.`,
       reason: "Low Battery Backup",
+      category: "gauge",
       severity: "major",
     });
   }
@@ -132,7 +214,7 @@ function calculateAlarms(reading, thresholds) {
       key: "rectifier",
       value: "Rectifier Alarm",
       reason: "Rectifier not working",
-      // title: "Rectifier Alarm",
+      category: "status",
       severity: "major",
     });
   }
@@ -142,7 +224,7 @@ function calculateAlarms(reading, thresholds) {
       key: "inverter",
       value: "Inverter Alarm",
       reason: "Inverter Alarm from HUPS",
-      // title: "Inverter Alarm",
+      category: "status",
       severity: "major",
     });
   }
@@ -152,7 +234,7 @@ function calculateAlarms(reading, thresholds) {
       key: "overload",
       value: "OverLoad Alarm",
       reason: "System Overload",
-      // title: "OverLoad Alarm",
+      category: "status",
       severity: "major",
     });
   }
@@ -162,7 +244,7 @@ function calculateAlarms(reading, thresholds) {
       key: "mppt",
       value: `MPPT Alarm`,
       reason: "MPPT Alarm from HUPS",
-      // title: "MPPT Alarm",
+      category: "status",
       severity: "major",
     });
   }
@@ -172,7 +254,7 @@ function calculateAlarms(reading, thresholds) {
       key: "mosfet",
       value: `MOSFET Alarm`,
       reason: "MOSFET Alarm from HUPS",
-      // title: "MOSFET Alarm",
+      category: "status",
       severity: "major",
     });
   }
@@ -182,7 +264,7 @@ function calculateAlarms(reading, thresholds) {
       key: "mainStatus",
       value: "Mains Alarm",
       reason: "Mains is down",
-      // title: "Mains Alarm",
+      category: "status",
       severity: "major",
     });
   }
@@ -195,7 +277,27 @@ function calculateAlarms(reading, thresholds) {
       key: "doorStatus",
       value: `Door Alarm`,
       reason: "Door is Open",
-      // title: "Door is Open",
+      category: "status",
+      severity: "minor",
+    });
+  }
+
+  if (hupsSOCAlarm) {
+    alarms.minor.push({
+      key: "hupsSOC",
+      value: `HUPS SOC`,
+      reason: "Hups Battery % low",
+      category: "status",
+      severity: "minor",
+    });
+  }
+
+  if (hupsBatBackupAlarm) {
+    alarms.minor.push({
+      key: "hupsBatBackup",
+      value: `HUPS Battery Backup`,
+      reason: "Low Battery Backup",
+      category: "status",
       severity: "minor",
     });
   }
@@ -205,6 +307,7 @@ function calculateAlarms(reading, thresholds) {
       key: "lockStatus",
       value: `Lock Alarm`,
       reason: "Lock is Open",
+      category: "status",
       // title: "Lock is Open",
       severity: "minor",
     });
@@ -217,6 +320,7 @@ function calculateAlarms(reading, thresholds) {
       key: "wrongPassword",
       value: `Wrong Password Attempt : ${wrongPasswordAttempts}`,
       reason: "Wrong Password Entered for opening door",
+      category: "status",
       // title: `Wrong Password Attempt : ${wrongPasswordAttempts}`,
       severity: "minor",
     });
@@ -227,4 +331,5 @@ function calculateAlarms(reading, thresholds) {
 
 module.exports = {
   calculateAlarms,
+  getDashboardStatus,
 };

@@ -23,6 +23,7 @@ const {
   consume,
   publishLog,
   publishAlarmResult,
+  publishReading,
 } = require("./services/rabbit");
 const parseQueryDate = require("./alarm/dateParser.js");
 const parseIstLogTimestamp = require("./alarm/timestampParser.js");
@@ -42,6 +43,25 @@ const logger = require("./logger/logger.js");
 
 const nmsRoutes = require("./routes/nms");
 
+const { connectRedis } = require("./services/redisClient");
+
+const {
+  initializeDeviceStatusRedis,
+  updateDeviceStateRedis,
+  getDeviceStateRedis,
+} = require("./services/deviceStatusRedis");
+
+const {
+  initializeCurrentAlarmCache,
+  setCurrentAlarms,
+  getCurrentAlarms,
+  getAllCurrentAlarms,
+} = require("./services/currentAlarmMemoryCache");
+
+const {
+  startDeviceStatePersistence,
+} = require("./services/deviceStatePersistence");
+
 const app = express();
 const connectedDevices = new Map();
 app.use(bodyParser.json());
@@ -54,6 +74,100 @@ app.use("/api/nms", nmsRoutes);
 
 const deviceCache = new Map();
 
+const HEARTBEAT_FLUSH_INTERVAL = 30 * 1000;
+
+const heartbeatCache = new Map();
+
+let heartbeatFlushInProgress = false;
+
+async function initializeHeartbeatCache() {
+  const devices = await Device.find(
+    {},
+    {
+      ip: 1,
+      deviceStatus: 1,
+      lastPacketTime: 1,
+      lastStatusChangeTimeTicks: 1,
+    },
+  ).lean();
+
+  heartbeatCache.clear();
+
+  for (const device of devices) {
+    heartbeatCache.set(device.ip, {
+      lastPacketTime: device.lastPacketTime
+        ? new Date(device.lastPacketTime).getTime()
+        : 0,
+
+      deviceStatus: device.deviceStatus || "DOWN",
+      dirty: false,
+      statusDirty: false,
+      checkingDown: false,
+      pendingUpPersistence: false,
+    });
+  }
+
+  console.log(`Heartbeat cache initialized for ${heartbeatCache.size} devices`);
+}
+
+const v8 = require("v8");
+
+app.get("/debug/heap-snapshot", (req, res) => {
+  try {
+    const fileName = v8.writeHeapSnapshot();
+
+    console.log("[HEAP SNAPSHOT CREATED]", fileName);
+
+    res.json({
+      success: true,
+      fileName,
+    });
+  } catch (error) {
+    console.error("Heap snapshot failed:", error);
+
+    res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
+
+const memoryMonitor = setInterval(() => {
+  const mem = process.memoryUsage();
+
+  let totalSocketBufferBytes = 0;
+  let maxSocketBufferBytes = 0;
+
+  for (const socket of connectedDevices.values()) {
+    const bufferSize = socket.buffer?.length || 0;
+
+    totalSocketBufferBytes += bufferSize;
+
+    maxSocketBufferBytes = Math.max(maxSocketBufferBytes, bufferSize);
+  }
+
+  // console.log("[EMS MEMORY]", {
+  //   time: new Date().toLocaleTimeString(),
+
+  //   heapUsedMB: (mem.heapUsed / 1024 / 1024).toFixed(2),
+  //   heapTotalMB: (mem.heapTotal / 1024 / 1024).toFixed(2),
+
+  //   externalMB: (mem.external / 1024 / 1024).toFixed(2),
+  //   arrayBuffersMB: (mem.arrayBuffers / 1024 / 1024).toFixed(2),
+
+  //   rssMB: (mem.rss / 1024 / 1024).toFixed(2),
+
+  //   totalSocketBufferMB: (totalSocketBufferBytes / 1024 / 1024).toFixed(2),
+
+  //   maxSocketBufferKB: (maxSocketBufferBytes / 1024).toFixed(2),
+
+  //   activeDataHandlers,
+  //   maxActiveDataHandlers,
+  //   waitingForRedis,
+  //   waitingForAlarmQueueAdmission,
+  //   waitingForReadingQueueAdmission,
+  // });
+}, 10000);
 
 // ===================== SSE: Snapshot Notifications =====================
 const snapshotSseClients = new Set();
@@ -111,9 +225,10 @@ app.get("/api/events/snapshots", (req, res) => {
   });
 });
 
-
 const logStreams = {};
 
+// Enable MongoDB query logging
+// mongoose.set("debug", true);
 
 // 🔌 DB connection
 mongoose
@@ -122,14 +237,28 @@ mongoose
     logger.info("MongoDB connected");
 
     try {
+      await connectRedis();
+
+      // 2. Initialize device status in Redis.
+      await initializeDeviceStatusRedis();
+
+      // 3. Initialize current alarms in Node.js memory.
+      await initializeCurrentAlarmCache();
+
       // LOAD THE EXISTING CAMERA/DEVICE METADATA CACHE.
       await loadDeviceCache();
 
       // INITIALIZE IP -> MongoDB DEVICE ID + CURRENT STATUS
       await initializeDeviceStatusCache();
 
+      await initializeHeartbeatCache();
+
       // START MONITORING AND PERIODIC PING-RECORD CREATION
-      startStatusMonitor();
+      startStatusMonitor(heartbeatCache);
+      startDeviceStatePersistence();
+
+      setInterval(flushHeartbeatUpdates, HEARTBEAT_FLUSH_INTERVAL);
+
       startPingRecordService();
 
       logger.info("Device status cache and ping-record service started");
@@ -190,8 +319,10 @@ async function loadDeviceCache() {
     const devices = await Device.find({}, { ip: 1, ipCamera: 1 }).lean();
 
     deviceCache.clear();
-    devices.forEach(d => {
+
+    devices.forEach((d) => {
       if (!d.ip) return;
+
       deviceCache.set(d.ip, {
         cameraType: d.ipCamera?.type || null,
         cameraIP: d.ipCamera?.ip || null,
@@ -245,7 +376,6 @@ app.get("/api/ping", async (req, res) => {
 */
 app.post("/api/login", async (req, res) => {
   try {
-
     const { username, password } = req.body;
 
     // Admin login
@@ -289,6 +419,74 @@ app.post("/api/login", async (req, res) => {
     res.status(500).json({ error: "Failed to fetch users" });
   }
 });
+
+// *===================== SMS OTP API =====================
+
+app.post("/api/send-otp", async (req, res) => {
+  try {
+    const { mobileNumber, ip, smsgateip, deviceinfo } = req.body;
+
+    console.log("Mobile: ", mobileNumber);
+
+    if (!mobileNumber || !/^\+?[1-9]\d{9,14}$/.test(mobileNumber)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid mobile number",
+      });
+    }
+
+    console.log("mobile");
+
+    // Generate 6-digit OTP
+    const otp = require("crypto").randomInt(100000, 1000000).toString();
+    const ttl = "03";
+
+    const cmd = `%L00RO${otp}${ttl}${getFormattedDateTime()}$`;
+
+    console.log("building cmd");
+
+    // Send SMS through Android Gateway | SMSGate
+    const response = await axios.post(
+      `http://192.168.1.3:8080/message`,
+      {
+        textMessage: {
+          text: `Your TechnoEMS OTP is ${otp}`,
+        },
+        phoneNumbers: [mobileNumber],
+      },
+      {
+        auth: {
+          username: "sms",
+          password: "HwiKIbkH",
+        },
+        timeout: 15000,
+      },
+    );
+
+    console.log("sending cmd");
+
+    // const cmdResponse = await axios.post(`http://localhost:5000/command`, {
+    //   ip: "192.168.0.2",
+    //   command: cmd,
+    // });
+
+    // console.log("Command sent: ", cmdResponse);
+
+    return res.json({
+      success: true,
+      message: "OTP request accepted by SMS gateway",
+    });
+  } catch (error) {
+    console.error("SMS OTP Error:", error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to send OTP",
+    });
+  }
+});
+
+// *===================== SMS OTP API =====================
 
 // *====================  USER API  ========================
 // ✅ Register new user
@@ -398,7 +596,6 @@ app.put("/api/user/:id", async (req, res) => {
 // ✅ Delete User
 app.delete("/api/user/:username", async (req, res) => {
   try {
-
     const { adminPassword } = req.body;
 
     // Comparing Admin Password
@@ -412,7 +609,6 @@ app.delete("/api/user/:username", async (req, res) => {
     if (result.deletedCount === 0)
       return res.status(404).json({ error: "User not found" });
     res.json({ message: "User deleted successfully" });
-
   } catch (error) {
     console.error("Error deleting user:", error);
 
@@ -723,7 +919,7 @@ app.put("/api/device/approve/:ip", authMiddleware, async (req, res) => {
     device.approvedBy = req.user.username;
 
     console.log("Saving device");
-    console.log(device);
+    // console.log(device);
     await device.save();
     logger.info("Device saved", device);
 
@@ -767,7 +963,6 @@ app.put("/api/device/reject/:ip", authMiddleware, async (req, res) => {
     await device.save();
 
     res.json(device);
-
   } catch (err) {
     console.error("Failed to fetch alarm summary:", err);
 
@@ -786,47 +981,142 @@ app.put("/api/device/reject/:ip", authMiddleware, async (req, res) => {
 });
 
 // ✅ ALARMS SUMMARY
-app.get("/api/alarms/current/summary", async (req, res) => {
-  try {
-    const devices = await Device.find(
-      {},
-      {
-        currentAlarms: 1,
-      },
-    ).lean();
+// app.get("/api/alarms/current/summary", async (req, res) => {
+//   try {
+//     const devices = await Device.find(
+//       {},
+//       {
+//         currentAlarms: 1,
+//       },
+//     ).lean();
 
+//     let critical = 0;
+//     let major = 0;
+//     let minor = 0;
+
+//     for (const device of devices) {
+//       critical += device.currentAlarms?.critical?.length || 0;
+//       major += device.currentAlarms?.major?.length || 0;
+//       minor += device.currentAlarms?.minor?.length || 0;
+//     }
+
+//     res.json({
+//       critical,
+//       major,
+//       minor,
+//     });
+//   } catch (err) {
+//     logger.error(
+//       {
+//         error: err.message,
+//         stack: err.stack,
+//       },
+//       "Failed to fetch alarm summary",
+//     );
+//     res.status(500).json({
+//       error: "Failed to fetch alarm summary",
+//     });
+//   }
+// });
+
+app.get("/api/alarms/current/summary", (req, res) => {
+  try {
     let critical = 0;
     let major = 0;
     let minor = 0;
 
-    for (const device of devices) {
-      critical += device.currentAlarms?.critical?.length || 0;
-      major += device.currentAlarms?.major?.length || 0;
-      minor += device.currentAlarms?.minor?.length || 0;
+    for (const [, alarms] of getAllCurrentAlarms()) {
+      critical += alarms.critical?.length || 0;
+      major += alarms.major?.length || 0;
+      minor += alarms.minor?.length || 0;
     }
 
-    res.json({
+    return res.json({
       critical,
       major,
       minor,
     });
   } catch (err) {
-    logger.error(
-      {
-        error: err.message,
-        stack: err.stack,
-      },
-      "Failed to fetch alarm summary",
-    );
-    res.status(500).json({
+    console.error("Failed to fetch alarm summary:", err);
+
+    return res.status(500).json({
       error: "Failed to fetch alarm summary",
     });
   }
 });
 
+// app.get("/api/alarms/current", async (req, res) => {
+//   const severity = req.query.severity;
+
+//   const allowedSeverities = ["critical", "major", "minor"];
+
+//   if (!allowedSeverities.includes(severity)) {
+//     return res.status(400).json({
+//       error: "Invalid severity. Use critical, major or minor",
+//     });
+//   }
+
+//   try {
+//     const alarmPath = `currentAlarms.${severity}`;
+
+//     // const devices = await Device.find().lean();
+
+//     const devices = await Device.find(
+//       {
+//         [`${alarmPath}.0`]: { $exists: true },
+//       },
+//       {
+//         ip: 1,
+//         deviceName: 1,
+//         location: 1,
+//         [alarmPath]: 1,
+//       },
+//     ).lean();
+
+//     const result = [];
+
+//     for (const device of devices) {
+//       const alarms = device.currentAlarms?.[severity] || [];
+
+//       // alarms.forEach((alarm) => {
+//       //   result.push({
+//       //     ip: device.ip,
+//       //     deviceName: device.deviceName,
+//       //     location: device.location,
+//       //     alarm,
+//       //   });
+//       // });
+
+//       for (const alarm of alarms) {
+//         result.push({
+//           ip: device.ip,
+//           deviceName: device.deviceName ?? null,
+//           location: device.location ?? null,
+//           alarm,
+//         });
+//       }
+//     }
+
+//     res.json(result);
+//   } catch (err) {
+//     console.error("Failed to fetch current alarms:", err);
+
+//     logger.error(
+//       {
+//         error: err.message,
+//         stack: err.stack,
+//         severity,
+//       },
+//       "Failed to fetch current alarms",
+//     );
+
+//     res.status(500).json({
+//       error: "Failed",
+//     });
+//   }
+// });
 
 app.get("/api/alarms/current", async (req, res) => {
-
   const severity = req.query.severity;
 
   const allowedSeverities = ["critical", "major", "minor"];
@@ -838,65 +1128,99 @@ app.get("/api/alarms/current", async (req, res) => {
   }
 
   try {
+    const cachedEntries = getAllCurrentAlarms();
 
-    const devices = await Device.find().lean();
+    const activeEntries = cachedEntries.filter(
+      ([, alarms]) => alarms[severity]?.length > 0,
+    );
+
+    const ips = activeEntries.map(([ip]) => ip);
+
+    if (ips.length === 0) {
+      return res.json([]);
+    }
+
+    const devices = await Device.find(
+      {
+        ip: { $in: ips },
+      },
+      {
+        ip: 1,
+        deviceName: 1,
+        location: 1,
+      },
+    ).lean();
+
+    const deviceMap = new Map(devices.map((device) => [device.ip, device]));
 
     const result = [];
 
-    for (const device of devices) {
-      const alarms = device.currentAlarms?.[severity] || [];
+    for (const [ip, alarms] of activeEntries) {
+      const device = deviceMap.get(ip);
 
-      alarms.forEach((alarm) => {
+      if (!device) continue;
+
+      for (const alarm of alarms[severity]) {
         result.push({
-          ip: device.ip,
-          deviceName: device.deviceName,
-          location: device.location,
+          ip,
+          deviceName: device.deviceName ?? null,
+          location: device.location ?? null,
           alarm,
         });
-      });
-
+      }
     }
 
-    res.json(result);
-
+    return res.json(result);
   } catch (err) {
     console.error("Failed to fetch current alarms:", err);
 
-    logger.error(
-      {
-        error: err.message,
-        stack: err.stack,
-        severity,
-      },
-      "Failed to fetch current alarms",
-    );
-
-    res.status(500).json({
-      error: "Failed",
+    return res.status(500).json({
+      error: "Failed to fetch current alarms",
     });
   }
 });
 
-app.get("/api/device/:ip/alarms", async (req, res) => {
+// app.get("/api/device/:ip/alarms", async (req, res) => {
+//   const ip = req.params.ip;
 
-  const ip = req.params.ip;
+//   const device = await Device.findOne(
+//     { ip },
+//     {
+//       currentAlarms: 1,
+//     },
+//   );
 
-  const device = await Device.findOne(
-    { ip },
-    {
-      currentAlarms: 1,
-    },
-  );
+//   if (!device)
+//     return res.status(404).json({
+//       error: "Device not found",
+//     });
 
-  if (!device)
-    return res.status(404).json({
-      error: "Device not found",
+//   res.json(device.currentAlarms);
+// });
+
+app.get("/api/device/:ip/alarms", (req, res) => {
+  try {
+    const ip = req.params.ip;
+
+    const alarms = getCurrentAlarms(ip);
+
+    if (alarms === null) {
+      return res.status(404).json({
+        error: "Device not found",
+      });
+    }
+
+    return res.json(alarms);
+  } catch (error) {
+    console.error("Failed to fetch device alarms:", error);
+
+    return res.status(500).json({
+      error: "Failed to retrieve device alarms",
     });
-
-  res.json(device.currentAlarms);
-
+  }
 });
-// *====================  DEVICE API  ====================== 
+
+// *====================  DEVICE API  ======================
 
 // *==================== SNAPSHOTS API =====================
 // ✅ Serve snapshot images
@@ -933,7 +1257,6 @@ app.get("/api/snapshots/:imageName", (req, res) => {
     // Send the image file
     res.sendFile(imagePath);
   } catch (dirErr) {
-
     console.error("Snapshots directory error:", dirErr);
 
     logger.error(
@@ -967,7 +1290,6 @@ app.get("/api/snapshots", (req, res) => {
     // Extract the last part of IP
     const ipSuffix = rawIP.slice(8).replace(/[. ]/g, "_"); // Gets characters 9-16 (0-indexed)
     // console.log("MAC ADDRESS: ", macSuffix);
-
 
     const snapshotsDir = `${snapshotOutputDir}/${ipSuffix}`;
     console.log(snapshotsDir);
@@ -1024,7 +1346,6 @@ app.get("/api/snapshots", (req, res) => {
 // ✅ Command endpoint
 app.post("/command", (req, res) => {
   try {
-
     const { ip, command } = req.body;
     // console
     // const normalizedIP = ip.toLowerCase(); //! Converting to LowerCase()
@@ -1034,7 +1355,6 @@ app.post("/command", (req, res) => {
       connectedDevices.delete(ip);
       return res.status(404).json({ message: `Device ${ip} not connected` });
     }
-
 
     const buffer = Buffer.from(command, "utf-8");
     deviceSocket.write(buffer, (err) => {
@@ -1098,11 +1418,9 @@ app.get("/api/readings", async (req, res) => {
   }
 });
 
-
 // ✅ Get logs saved in PC
 app.post("/api/log-command", (req, res) => {
   try {
-
     const { date, ip, command, status, message } = req.body;
 
     // console.log(date, ip, command, status, message);
@@ -1172,132 +1490,6 @@ app.post("/api/log-command", (req, res) => {
   }
 });
 
-//! ✅ Fetch logs from PC - CHECK THIS WHETHER IN USE OR NOT
-// app.get("/api/device-logs", (req, res) => {
-//   try {
-//     const { ip, type = "inc", hours = 1 } = req.query;
-
-//     if (!ip) return res.status(400).json({ error: "MAC required" });
-
-//     const macDir = ip.replace(/[:. ]/g, "_");
-
-//     let baseDir;
-//     if (type === "inc") baseDir = IncLogDir;
-//     else if (type === "out") baseDir = outLogDir;
-//     else if (type === "alarm") baseDir = alarmLogDir;
-//     else return res.status(400).json({ error: "Invalid log type" });
-
-//     const deviceDir = path.join(baseDir, macDir);
-
-//     if (!fs.existsSync(deviceDir)) {
-//       return res.json({ logs: [] });
-//     }
-
-//     const cutoffTime = Date.now() - hours * 60 * 60 * 1000;
-//     const logs = [];
-
-//     const files = fs.readdirSync(deviceDir)
-//       .filter(f => f.endsWith(type === "out" ? ".out" : ".inc"))
-//       .sort()
-//       .reverse(); // latest first
-
-//     for (const file of files) {
-//       const filePath = path.join(deviceDir, file);
-//       const content = fs.readFileSync(filePath, "utf-8");
-
-//       content.split("\n").forEach(line => {
-//         const match = line.match(/^\[(.*?)\]/);
-//         if (!match) return;
-
-//         const logTime = new Date(match[1]).getTime();
-//         if (logTime >= cutoffTime) logs.push(line);
-//       });
-//     }
-
-//     res.json({ logs: logs.reverse() });
-//   } catch (err) {
-//     console.error("Error fetching device logs:", err?.stack);
-//   }
-
-
-// });
-
-
-
-// OLD LOG FILE PARSING
-// function parseOldAlarm(payload, timestamp) {
-//   const entries = [];
-
-//   const tokens = String(payload)
-//     .split(",")
-//     .map(t => t.trim())
-//     .filter(Boolean);
-
-//   for (const token of tokens) {
-
-//     const idx = token.indexOf(":");
-
-//     if (idx === -1) {
-
-//       entries.push({
-//         timestamp: timestamp.toISOString(),
-//         alarm: token,
-//         event: "ACTIVE"
-//       });
-
-//       continue;
-//     }
-
-//     const alarm = token.slice(0, idx).trim();
-//     const value = token.slice(idx + 1).trim();
-
-//     entries.push({
-//       timestamp: timestamp.toISOString(),
-//       alarm,
-//       event: value
-//     });
-
-//   }
-
-//   return entries;
-// }
-
-// NEW LOG FILE PARSING
-// function parseNewAlarm(line, timestamp) {
-
-//   const alarmMatch = line.match(
-//     /\|\s*ALARM:\s*(.*?)\s*\|\s*EVENT:\s*(.*?)\s*$/
-//   );
-
-//   if (!alarmMatch)
-//     return [];
-
-//   return [{
-//     timestamp: timestamp.toISOString(),
-//     alarm: alarmMatch[1].trim(),
-//     event: alarmMatch[2].trim()
-//   }];
-// }
-
-// function parseAlarmLine(line, payload, timestamp) {
-//   if (
-//     line.includes("ALARM:") &&
-//     line.includes("EVENT:")
-//   ) {
-
-//     return parseNewAlarm(
-//       line,
-//       timestamp
-//     );
-
-//   }
-
-//   return parseOldAlarm(
-//     payload,
-//     timestamp
-//   );
-// }
-
 /*
  * ALARM HISTORY API
  *
@@ -1344,7 +1536,7 @@ app.get("/api/alarm-history", async (req, res) => {
     }
 
     const macFolder = ip.replace(/[:. ]/g, "_");
-    const baseDir = `C:/CommandLogs/alarm/${macFolder}`;
+    const baseDir = path.join(alarmLogDir, macFolder);
 
     const cacheKey = `${ip}|${from}|${to}`;
 
@@ -1357,7 +1549,6 @@ app.get("/api/alarm-history", async (req, res) => {
     let cache = alarmHistoryCache.get(cacheKey);
 
     if (cache) {
-
       console.log("✅ Returning alarm history from cache");
 
       const start = (pageNo - 1) * pageLimit;
@@ -1438,7 +1629,6 @@ app.get("/api/alarm-history", async (req, res) => {
         let payload = null;
 
         if (!text.includes("ALARM:")) {
-
           const pipeParts = text
             .split("|")
             .map((p) => p.trim())
@@ -1632,7 +1822,6 @@ app.get("/api/device-availablity", async (req, res) => {
 });
 
 app.post("/api/cloud-readings", async (req, res) => {
-
   try {
     await SensorReading.create(req.body);
     res.json({
@@ -1658,7 +1847,6 @@ app.post("/api/cloud-readings", async (req, res) => {
 // ✅ Debug routes
 // app.use('/debug', require('./auth/debug'));
 
-
 // 📡 TCP Server
 const BULK_SAVE_LIMIT = 1000;
 let readingBuffer = [];
@@ -1678,7 +1866,6 @@ const alarmLogDir = process.env.ALARM_LOG_DIR;
 const snapshotOutputDir = process.env.SNAP_DIR;
 
 const logDir = outLogDir;
-
 
 function dirCheck(dir, enabled) {
   if (!enabled) return;
@@ -1751,7 +1938,6 @@ async function DBCleanup() {
       console.log("No Sensor Data found", "CLEANUP");
       return;
     }
-
 
     if (sensorRecordsCount > MAX_DOCS) {
       // Getting the boundary Document of SensorReading to delete all documents before from that bounday date
@@ -1901,7 +2087,6 @@ function logCleanupScheduler() {
 logCleanupScheduler();
 // *=================================== CLEANING CODE ===================================
 
-
 function getLogStream(filePath) {
   if (!logStreams[filePath]) {
     // make sure directory exists
@@ -1957,9 +2142,7 @@ function calibrateTemperature(temp) {
 
 // SEND DATA TO AWS
 async function sendToCloud(reading) {
-
   try {
-
     await axios.post(
       "http://98.88.250.83/api/cloud-readings",
       reading.toObject(),
@@ -2019,72 +2202,158 @@ async function sendToCloud(reading) {
 // }
 
 async function updateDeviceStatus(ip) {
+  const now = new Date();
+
+  let heartbeat = heartbeatCache.get(ip);
+
+  if (!heartbeat) {
+    heartbeat = {
+      lastPacketTime: now,
+      deviceStatus: "DOWN",
+      dirty: true,
+      statusDirty: false,
+      lastStatusChangeTimeTicks: 0,
+    };
+
+    heartbeatCache.set(ip, heartbeat);
+  }
+
+  // Update heartbeat in memory.
+  heartbeat.lastPacketTime = now;
+  heartbeat.dirty = true;
+
+  const timestampToSave = heartbeat.lastPacketTime;
+
+  // Only update Redis when the device transitions to UP.
+  if (heartbeat.deviceStatus !== "UP") {
+    heartbeat.deviceStatus = "UP";
+    heartbeat.statusDirty = true;
+    heartbeat.lastStatusChangeTimeTicks = now.getTime();
+  }
+
+  if (!heartbeat.statusDirty) {
+    return;
+  }
+
   try {
-    const now = new Date();
+    await updateDeviceStateRedis(ip, {
+      deviceStatus: "UP",
+      lastStatusChangeTimeTicks: heartbeat.lastStatusChangeTimeTicks,
+    });
 
-    // Update status and change timestamp only when transitioning to UP.
-    const transitionResult = await Device.updateOne(
-      { ip, deviceStatus: { $ne: "UP" } },
-      {
-        $set: {
-          deviceStatus: "UP",
-          lastPacketTime: now,
-          lastStatusChangeTimeTicks: Date.now(),
-        },
-      },
-    );
+    heartbeat.statusDirty = false;
 
-    if (transitionResult.matchedCount === 0) {
-      // Device may already be UP, or it may not exist.
-      const heartbeatResult = await Device.updateOne(
-        { ip },
-        { $set: { lastPacketTime: now } },
-      );
-
-      if (heartbeatResult.matchedCount === 0) {
-        console.warn(`[DeviceStatus] No registered device found for IP ${ip}`);
-        return;
-      }
+    if (heartbeat.lastPacketTime === timestampToSave) {
+      heartbeat.dirty = false;
+    } else {
+      heartbeat.dirty = true;
     }
 
     updateDeviceStatusCache(ip, "UP");
-  } catch (err) {
-    console.error(`[DeviceStatus] Failed to update ${ip}:`, err);
+  } catch (error) {
+    heartbeat.dirty = true;
+    heartbeat.statusDirty = true;
+
+    console.error(
+      `[DeviceStatus] Redis update failed for ${ip}:`,
+      error.message,
+    );
   }
 }
 
-setInterval(async () => {
-  if (readingBuffer.length === 0) return;
+async function flushHeartbeatUpdates() {
+  if (heartbeatFlushInProgress) return;
 
-  const toSave = readingBuffer.splice(0, BULK_SAVE_LIMIT);
+  heartbeatFlushInProgress = true;
 
-  try {
-    await SensorReading.insertMany(toSave, { ordered: false });
+  // Snapshot the pending timestamps.
+  const pending = [];
 
-    const uniqueMacs = [...new Set(toSave.map((r) => r.ip))];
-
-    await Promise.all(uniqueMacs.map((ip) => updateDeviceStatus(ip)));
-  } catch (err) {
-    console.error("Periodic bulk save error:", err);
-
-    logger.error(
-      {
-        error: err.message,
-        stack: err.stack,
-        operation: "periodic bulk save",
-      },
-      "Periodic bulk save error",
-    );
+  for (const [ip, heartbeat] of heartbeatCache.entries()) {
+    if (heartbeat.dirty && !heartbeat.statusDirty) {
+      pending.push({
+        ip,
+        timestamp: heartbeat.lastPacketTime,
+      });
+    }
   }
 
-}, 2000);
+  if (pending.length === 0) {
+    heartbeatFlushInProgress = false;
+    return;
+  }
 
+  try {
+    const operations = pending.map(({ ip, timestamp }) => ({
+      updateOne: {
+        filter: { ip },
+        update: {
+          $set: {
+            lastPacketTime: new Date(timestamp),
+          },
+        },
+      },
+    }));
+
+    await Device.bulkWrite(operations, { ordered: false });
+
+    // Clear dirty only if no newer packet arrived during the write.
+    for (const item of pending) {
+      const current = heartbeatCache.get(item.ip);
+
+      if (
+        current &&
+        current.lastPacketTime === item.timestamp &&
+        !current.statusDirty
+      ) {
+        current.dirty = false;
+      }
+    }
+  } catch (error) {
+    // Do not clear dirty flags. The next interval will retry.
+    console.error("Heartbeat bulkWrite failed:", error);
+  } finally {
+    heartbeatFlushInProgress = false;
+  }
+}
+
+// TIME BASED READING FLUSH
+// setInterval(async () => {
+//   if (readingBuffer.length === 0) return;
+
+//   const toSave = readingBuffer.splice(0, BULK_SAVE_LIMIT);
+
+//   try {
+//     await SensorReading.insertMany(toSave, { ordered: false });
+
+//     const uniqueMacs = [...new Set(toSave.map((r) => r.ip))];
+
+//     // await Promise.all(uniqueMacs.map((ip) => updateDeviceStatus(ip)));
+//   } catch (err) {
+//     console.error("Periodic bulk save error:", err);
+
+//     logger.error(
+//       {
+//         error: err.message,
+//         stack: err.stack,
+//         operation: "periodic bulk save",
+//       },
+//       "Periodic bulk save error",
+//     );
+//   }
+// }, 2000);
+
+let activeDataHandlers = 0;
+let maxActiveDataHandlers = 0;
+
+let waitingForRedis = 0;
+let waitingForReadingQueueAdmission = 0;
+let waitingForAlarmQueueAdmission = 0;
 
 const server = net.createServer((socket) => {
   // let buffer = Buffer.alloc(0);
   socket.buffer = Buffer.alloc(0);
   let packetCount = 0;
-
 
   const clientInfo = `${socket.remoteAddress}:${socket.remotePort}`;
   const connStart = Date.now();
@@ -2099,6 +2368,16 @@ const server = net.createServer((socket) => {
   logger.info(`New TCP Connection from`, clientInfo);
 
   socket.on("data", async (data) => {
+    // socket.on("data", async (data) => {
+    console.log("========== RAW TCP DEBUG ==========");
+    console.log("Remote:", socket.remoteAddress);
+    console.log("Length:", data.length);
+    console.log("HEX:", data.toString("hex"));
+    console.log("===================================");
+
+    // Existing packet-processing logic continues here
+    // });
+
     const dataStart = Date.now();
     // buffer = Buffer.concat([buffer, data]);
     socket.buffer = Buffer.concat([socket.buffer, data]);
@@ -2107,7 +2386,7 @@ const server = net.createServer((socket) => {
       console.log("========================================");
       console.log("RAW TCP CHUNK");
       console.log("Length:", data.length);
-      console.log("ASCII:", JSON.stringify(data.toString("ascii")));
+      // console.log("ASCII:", JSON.stringify(data.toString("ascii")));
       console.log(
         "EVENT COUNT:",
         (data.toString("ascii").match(/#EVENT/g) || []).length,
@@ -2117,16 +2396,20 @@ const server = net.createServer((socket) => {
 
     const PACKET_LEN = 58;
 
+    activeDataHandlers++;
+
+    maxActiveDataHandlers = Math.max(maxActiveDataHandlers, activeDataHandlers);
+
     try {
       // debug.bufferStats.discardedBytes.totalBytes += data.length;
 
-      console.log(`Raw data received ${data.toString('hex')} with length (${data.length} bytes) from`, clientInfo);
+      // console.log(`Raw data received ${data.toString('hex')} with length (${data.length} bytes) from`, clientInfo);
       // if (eMS_LOGS) {
       console.log(
         `Raw data received ${packetCount} with length ${data.length} from`,
         clientInfo,
       );
-      // }   
+      // }
       // packetCount++;
 
       // console.log("Raw data received")
@@ -2149,6 +2432,7 @@ const server = net.createServer((socket) => {
             socket.preambleHandled = true;
           }
         }
+
         // ============================================================
         // HUPS RESPONSE
         // ============================================================
@@ -2174,9 +2458,7 @@ const server = net.createServer((socket) => {
         // CHECK FOR PAST ALARM / DUMP PACKET
         // Total = 90 bytes
         // ============================================================
-
         if (socket.buffer.length >= 14) {
-
           // ============================================================
           // CHECK FOR PAST ALARM / DUMP MESSAGE
           // ============================================================
@@ -2186,7 +2468,6 @@ const server = net.createServer((socket) => {
           const eventStart = socket.buffer.indexOf(eventMarker);
 
           if (eventStart !== -1) {
-
             // Find end of this dump message
             const eventEnd = socket.buffer.indexOf(
               Buffer.from("\r\n"),
@@ -2256,8 +2537,14 @@ const server = net.createServer((socket) => {
         // Reject obvious garbage IPs
         // if (!ip.startsWith('192.168.')) {
         //   console.warn('🚫 Dropping invalid IP:', ip);
+        //   socket.buffer = socket.buffer.slice(1);
+        //   continue;
+        // }
+
+        // Check whether extracted IP is a registered device
         if (!deviceCache.has(ip)) {
           console.warn(`🚫 Dropping packet: Unknown device IP ${ip}`);
+
           // Resync buffer because this may be garbage/misaligned data
           socket.buffer = socket.buffer.slice(1);
           continue;
@@ -2327,15 +2614,15 @@ const server = net.createServer((socket) => {
         const waterLogging = !!packet[31]; // "!!" -> converts true/false to 1/0
         const waterLeakage = !!packet[32];
 
-        const outputVoltage = +packet.readInt16LE(33).toFixed(2);
-        const hupsDVC = (+packet.readInt16LE(35).toFixed(2)) / 100;
-        const inputVoltage = +packet.readInt16LE(37).toFixed(2);
+        const outputVoltage = +packet.readInt16LE(33).toFixed(2) / 10;
+        const hupsDVC = +packet.readInt16LE(35).toFixed(2) / 100;
+        const inputVoltage = +packet.readInt16LE(37).toFixed(2) / 10;
         const hupsBatBackup = +packet.readInt16LE(39).toFixed(2); // HUPS Battery Backup
         const batteryBackup = +packet.readFloatLE(41).toFixed(2);
 
         const alarmActive = !!packet[45];
 
-        // 0 -> No alarm | 1 -> Fire | 2 -> Smoke
+        // 0 -> No alarm | 1 -> Fire | 2 -> Smoke | SmokeWait -> 80 | Smoke + Fire -> 81
         const fireAlarm = packet[46];
         const fanLevel1Running = !!packet[47];
         const fanLevel2Running = !!packet[48];
@@ -2360,8 +2647,6 @@ const server = net.createServer((socket) => {
             Each alarm is represented by a single bit within the 'hupsStat' integer. 
             The loop iterates 8 times (for 8 alarms), extracting each bit and 
             storing the alarm status in the 'hupsAlarms' array.
-            
-            Mains | Rectifier | Inverter | O.Load 
         */
         for (let i = 0; i < 8; i++) {
           hupsAlarms[i] = (hupsStat >> i) & 0x01;
@@ -2381,31 +2666,30 @@ const server = net.createServer((socket) => {
           fanStatus[i] = (fanStatusBits >> (i * 2)) & 0x03; // 0=off, 1=healthy, 2=faulty
         }
         // console.log("Padding: ", padding);
-        console.log("firealarm : ", fireAlarm);
+        // console.log("hupsalarms : ", hupsAlarms);
 
         //* ===================== LOGGING EXTRACTED VALUES =====================
         if (eMS_LOGS) {
-
           // console.log("Humidity: ", humidity);
           // console.log("Input Voltage: ", inputVoltage);
           // console.log("Fan Status: ", fanStatus);
           // console.log(fanLevel1Running, fanLevel2Running, fanLevel3Running, fanLevel4Running);
           // console.log("BAT Volt: ", hupsBatVolt);
           // console.log("DV Current: ", hupsDVC);
-
           // console.log("Door status: ", doorStatus);
           // console.log("pwsFailCount: ", pwsFailCount);
-
         }
         //* ===================== LOGGING EXTRACTED VALUES =====================
 
-
+        // console.log("fire: ", fireAlarm);
+        console.log("battery:", batteryBackup);
+        console.log("HUPS: ", hupsAlarms);
+        console.log("hups bat backup: ", hupsBatBackup);
 
         if (padding === 0x31 && !alreadyReplied) {
           sendX(socket);
           alreadyReplied = 40; // Load Balancing
         }
-
 
         // ===================== RABBITMQ SNAPSHOT LOGIC =====================
         if (padding === 0x43 && doorStatus === "OPEN") {
@@ -2425,7 +2709,6 @@ const server = net.createServer((socket) => {
         }
         // ===================== RABBITMQ SNAPSHOT LOGIC =====================
 
-
         // ===================== Logging Incoming Data from Simulator | RABBITMQ =====================
         if (INC_LOGS_CMD) {
           publishLog({
@@ -2442,13 +2725,10 @@ const server = net.createServer((socket) => {
         }
         // ===================== Logging Incoming Data from Simulator | RABBITMQ =====================
 
-
-
         if (alreadyReplied) alreadyReplied--;
 
         // Extracting Fans Status
         // console.log("fanStatus", fanStatusBits);
-
 
         // console.log("Password Bit: ", pwsFailCount)// <-- Critical offset //Password
 
@@ -2466,7 +2746,6 @@ const server = net.createServer((socket) => {
           // buffer = buffer.slice(58);
           continue;
         }
-
 
         // Threshold-based alarms
         const thresholdAlarms = {
@@ -2488,8 +2767,20 @@ const server = net.createServer((socket) => {
           batteryBackupAlarm: batteryBackup < thresholds.batteryBackup.min,
         };
 
+        // UPDATING DEVICE STATUS TO UP
+        waitingForRedis++;
 
-        publishAlarm({
+        try {
+          await updateDeviceStatus(ip);
+        } finally {
+          waitingForRedis--;
+        }
+
+        // ========================== RABBIT MQ ALARM WORKER ==========================
+
+        waitingForAlarmQueueAdmission++;
+
+        const alarmPayload = {
           ip,
           humidity,
           insideTemperature,
@@ -2504,16 +2795,34 @@ const server = net.createServer((socket) => {
           fireAlarm,
           fanStatus,
           pwsFailCount,
+          hupsDVC,
+          hupsBatBackup,
+          hupsSOC,
           mainStatus: hupsAlarms[0],
           rectStatus: hupsAlarms[1],
           inveStatus: hupsAlarms[2],
           overStatus: hupsAlarms[3],
           mptStatus: hupsAlarms[4],
           mosfStatus: hupsAlarms[5],
-          timestamp: new Date(),
-        });
+          timestamp: packetTimestamp,
+        };
+
+        publishAlarm(alarmPayload).then(
+          () => {
+            waitingForAlarmQueueAdmission--;
+          },
+          (err) => {
+            waitingForAlarmQueueAdmission--;
+
+            console.error(
+              `[ALARM QUEUE] Failed to admit alarm into publisher queue for ${ip}:`,
+              err.message,
+            );
+          },
+        );
 
         // ========================== RABBIT MQ ALARM WORKER ==========================
+
         // }
 
         socket.deviceId = ip;
@@ -2541,7 +2850,7 @@ const server = net.createServer((socket) => {
           fanLevel3Running,
           fanLevel4Running,
           // fanFailBits, // keep for legacy (optional)
-          pwsFailCount, // keep for legacy (optional)
+          pwsFailCount,
           fan1Status: fanStatus[0],
           fan2Status: fanStatus[1],
           fan3Status: fanStatus[2],
@@ -2557,9 +2866,10 @@ const server = net.createServer((socket) => {
           hupsSOC,
           ...thresholdAlarms,
           // Set timestamp to IST
-          timestamp: packetTimestamp
+          timestamp: packetTimestamp,
         });
 
+        // console.log("Reading: ", reading.fireAlarm);
 
         // console.log("Fan1Status: ", reading.fan1Status)
         // console.log("Fan2Status: ", reading.fan2Status)
@@ -2575,35 +2885,71 @@ const server = net.createServer((socket) => {
 
         // readingBuffer = readingBuffer.filter(r => r.ip !== ip);
         // sendToCloud(reading);
-        readingBuffer.push(reading);
+
+        // readingBuffer.push(reading);
+
+        // Publish reading to RabbitMQ.
+        // MongoDB persistence is handled by readingWorker.js.
+        waitingForReadingQueueAdmission++;
+
+        try {
+          // Wait only until the local bounded publisher queue
+          // accepts the reading. RabbitMQ confirmation and MongoDB
+          // persistence happen independently in the background.
+          await publishReading(
+            reading.toObject({
+              depopulate: true,
+            }),
+          );
+        } catch (err) {
+          console.error(
+            `[READING QUEUE] Failed to admit reading for ${ip}:`,
+            err.message,
+          );
+
+          logger.error(
+            {
+              ip,
+              error: err.message,
+              stack: err.stack,
+              operation: "publish sensor reading",
+            },
+            "Failed to publish sensor reading to RabbitMQ",
+          );
+        } finally {
+          waitingForReadingQueueAdmission--;
+        }
+
         // console.log(`[BUFFER] pushed reading; readingBuffer.length=${readingBuffer.length}`);
         // console.log(`[eMS_LOGS] Finished parsing packet for MAC: ${ip}`);
 
-        if (readingBuffer.length >= BULK_SAVE_LIMIT) {
-          const toSave = [...readingBuffer];
-          readingBuffer = [];
+        // SIZE BASED READING FLUSH
+        // if (readingBuffer.length >= BULK_SAVE_LIMIT) {
+        //   const toSave = [...readingBuffer];
+        //   readingBuffer = [];
 
-          try {
-            await SensorReading.insertMany(toSave);
+        //   try {
+        //     await SensorReading.insertMany(toSave);
 
-            // Update deviceStatus only after successful save
-            const uniqueMacs = [...new Set(toSave.map((r) => r.ip))];
+        //     // Update deviceStatus only after successful save
+        //     const uniqueMacs = [...new Set(toSave.map((r) => r.ip))];
 
-            await Promise.all(uniqueMacs.map((ip) => updateDeviceStatus(ip)));
-          } catch (err) {
-            console.error("Immediate bulk save failed:", err);
+        //     // await Promise.all(uniqueMacs.map((ip) => updateDeviceStatus(ip)));
+        //   } catch (err) {
+        //     console.error("Immediate bulk save failed:", err);
 
-            logger.error(
-              {
-                error: err.message,
-                stack: err.stack,
-                operation: "immediate bulk save",
-                records: toSave.length,
-              },
-              "Immediate bulk save failed",
-            );
-          }
-        }
+        //     logger.error(
+        //       {
+        //         error: err.message,
+        //         stack: err.stack,
+        //         operation: "immediate bulk save",
+        //         records: toSave.length,
+        //       },
+        //       "Immediate bulk save failed",
+        //     );
+        //   }
+        // }
+
         // setImmediate(async () => {
         //   if (readingBuffer.length >= BULK_SAVE_LIMIT) {
         //     const batch = readingBuffer.splice(0);
@@ -2631,6 +2977,8 @@ const server = net.createServer((socket) => {
       );
 
       socket.destroy();
+    } finally {
+      activeDataHandlers--;
     }
   });
 
@@ -2660,7 +3008,6 @@ const server = net.createServer((socket) => {
     }
   });
 
-
   // setInterval(() => {
   //   if (readingBuffer.length > 0) {
   //     const toSave = [...readingBuffer];
@@ -2676,7 +3023,6 @@ const server = net.createServer((socket) => {
   //       );
   //   }
   // }, 5000);
-
 });
 
 server.listen(4000, "0.0.0.0", () => {
@@ -2698,5 +3044,3 @@ app.listen(5000, "0.0.0.0", () => {
 //     console.error("❌ Bulk insert failed:", err.message);
 //   }
 // }, 200); // flush every 200ms
-
-

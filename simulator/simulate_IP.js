@@ -1,31 +1,36 @@
 require("dotenv").config();
-const net = require('net');
-const path = require('path');
-const csv = require('csv-parser');
-const fs = require('fs');
+const net = require("net");
+const path = require("path");
+const csv = require("csv-parser");
+const fs = require("fs");
 // const { connected } = require('process');
-const WebSocket = require('ws');
+// const WebSocket = require("ws");
 
 const args = process.argv;
 
 // const TOTAL_DEVICES = 156;
 // const TOTAL_DEVICES = process.env.TOTAL_DEVICES;
-const TOTAL_DEVICES = Number(args[2]) || 100;
+const TOTAL_DEVICES = Number(process.env.TOTAL_DEVICES || args[2]) || 100;
+
+let isCSVMode =
+  (process.env.SIMULATOR_MODE || "random").toLowerCase() === "csv";
 const devices = [];
 let csvData = [];
 let currentSecond = 0;
-let isCSVMode = false;
-
+// let isCSVMode = false;
 
 const simulatorState = {
-  insideTemperature: 26,
+  insideTemperature: 55,
   outsideTemperature: 26,
-  outputVoltage: 4600,
-  inputVoltage: 33000,
+  outputVoltage: 222,
+  inputVoltage: 33,
   humidity: 60,
+  hupsDVC: 20,
+  hupsBat: 33,
+  batteryBackup: 4,
   fireAlarm: false,
-  leakage: false,
-  logging: false,
+  leakage: true,
+  logging: true,
   door: false,
   lock: false,
   password: false,
@@ -36,10 +41,9 @@ const simulatorState = {
   fan4: false,
   fan5: false,
   fan6: false,
-  hupsBat: 50,
-  hupsDVC: 60,
-  mode: "manual"
-}
+  // mode: "manual",
+  mode: "random",
+};
 
 // 🔥 PRE-INDEXING: Fast lookup structure
 let csvDataBySecond = new Map(); // { second → [row1, row2, ...] }
@@ -48,79 +52,52 @@ let PADDING_BYTE = 0;
 
 const connectedDevices = new Map();
 
-const wss = new WebSocket.Server({ port: 8090 });
+// const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
 
+// const ws = new WebSocket(`${wsProtocol}//${window.location.host}/simulator-ws`);
 console.log("📡 WebSocket server started on ws://localhost:8090");
 
+// wss.on("connection", (ws) => {
+//   console.log(" UI Client connected");
 
-wss.on("connection", (ws) => {
-  console.log(" UI Client connected");
+//   // Sending current 'simulatorState' to UI
+//   ws.send(JSON.stringify(simulatorState));
 
-  // Sending current 'simulatorState' to UI 
-  ws.send(JSON.stringify(simulatorState));
+//   ws.on("message", (message) => {
+//     try {
+//       const updatedData = JSON.parse(message.toString());
 
-  ws.on("message", (message) => {
-    try {
-      const updatedData = JSON.parse(message.toString());
+//       console.log("updated data: ", updatedData);
 
-      console.log("updated data: ", updatedData);
+//       // Normalize fan values coming from UI (supports legacy boolean and numeric)
+//       for (const fanKey of ["fan1", "fan2", "fan3", "fan4", "fan5", "fan6"]) {
+//         if (fanKey in updatedData) {
+//           const v = updatedData[fanKey];
+//           if (typeof v === "boolean") {
+//             updatedData[fanKey] = v;
+//           } else {
+//             // Back-compat: numeric 2 means "true" (force fail)
+//             const asNum = Number(v);
+//             updatedData[fanKey] = Number.isFinite(asNum)
+//               ? asNum === 2
+//               : Boolean(v);
+//           }
+//         }
+//       }
 
-      // Normalize fan values coming from UI (supports legacy boolean and numeric)
-      for (const fanKey of ["fan1", "fan2", "fan3", "fan4", "fan5", "fan6"]) {
-        if (fanKey in updatedData) {
-          const v = updatedData[fanKey];
-          if (typeof v === "boolean") {
-            updatedData[fanKey] = v;
-          } else {
-            // Back-compat: numeric 2 means "true" (force fail)
-            const asNum = Number(v);
-            updatedData[fanKey] = Number.isFinite(asNum) ? asNum === 2 : Boolean(v);
-          }
-        }
-      }
+//       // Update only provided fields in simulatorState
+//       Object.assign(simulatorState, updatedData);
 
-      // Update only provided fields in simulatorState
-      Object.assign(simulatorState, updatedData);
+//       console.log("🔄 Updated simulator state from UI:", simulatorState);
+//     } catch (error) {
+//       console.error("Error parsing message:", error.stack);
+//     }
+//   });
 
-      console.log("🔄 Updated simulator state from UI:", simulatorState);
-    } catch (error) {
-      console.error("Error parsing message:", error.stack);
-    }
-  })
-
-  ws.on("close", () => {
-    console.log(" UI Client disconnected");
-  })
-
-});
-
-// Single byte padding required by server to trigger picture capture
-// Behavior: send a short pulse of 67 (so outgoing packets include 0x43),
-// then reset to 0 immediately; schedule a repeating pulse every 1 minute.
-// function scheduleCameraClicker(pulseIntervalMs = 60000, pulseDurationMs = 500) {
-//   function sendPulse() {
-//     PADDING_BYTE = 67;
-//     console.log(`🔔 Padding pulse ON (0x${PADDING_BYTE.toString(16)})`);
-
-//     // After a short duration, reset back to 0
-//     setTimeout(() => {
-//       PADDING_BYTE = 0;
-//       console.log('🔕 Padding reset to 0');
-//     }, pulseDurationMs);
-//   }
-
-//   // Send immediate pulse once when called
-//   sendPulse();
-
-//   // Then schedule repeating pulses every `pulseIntervalMs`
-//   const interval = setInterval(() => {
-//     sendPulse();
-//   }, pulseIntervalMs);
-
-//   return {
-//     stop: () => clearInterval(interval)
-//   };
-// }
+//   ws.on("close", () => {
+//     console.log(" UI Client disconnected");
+//   });
+// });
 
 function startPaddingPulse() {
   console.log("🕒 Starting padding pulse (toggle every second)");
@@ -130,7 +107,7 @@ function startPaddingPulse() {
   setInterval(() => {
     // even second → 0
     // odd second → 63
-    PADDING_BYTE = (second % 2 === 0) ? 0x00 : 0x43;
+    PADDING_BYTE = second % 2 === 0 ? 0x00 : 0x43;
 
     console.log(`🔁 Second ${second} → Padding ${PADDING_BYTE}`);
 
@@ -156,7 +133,7 @@ function generateIP(index) {
 
   if (subnet > 255) {
     throw new Error(
-      `TOTAL_DEVICES too large for 192.168.x.y scheme: index=${index} subnet=${subnet}`
+      `TOTAL_DEVICES too large for 192.168.x.y scheme: index=${index} subnet=${subnet}`,
     );
   }
 
@@ -164,7 +141,13 @@ function generateIP(index) {
 }
 
 function ipStringToAsciiHexBuffer(ip) {
-  return Buffer.from(ip.split('.').map(n => parseInt(n, 10).toString(16).padStart(2, '0')).join(''), 'ascii');
+  return Buffer.from(
+    ip
+      .split(".")
+      .map((n) => parseInt(n, 10).toString(16).padStart(2, "0"))
+      .join(""),
+    "ascii",
+  );
 }
 
 function toFloatLE(value) {
@@ -187,42 +170,43 @@ function readCSV(filePath) {
 
     const stream = fs.createReadStream(csv_path);
 
-    stream.on('error', (err) => {
+    stream.on("error", (err) => {
       reject(err);
     });
 
-    stream.pipe(csv())
-      .on('data', (row) => {
-
+    stream
+      .pipe(csv())
+      .on("data", (row) => {
         const cleanedRow = {};
-        Object.keys(row).forEach(key => {
-          cleanedRow[key] = typeof row[key] === 'string' ? row[key].trim() : row[key];
+        Object.keys(row).forEach((key) => {
+          cleanedRow[key] =
+            typeof row[key] === "string" ? row[key].trim() : row[key];
         });
         results.push(cleanedRow);
       })
-      .on('end', () => {
+      .on("end", () => {
         resolve(results);
       })
-      .on('error', (err) => {
+      .on("error", (err) => {
         reject(err);
-      })
-  })
+      });
+  });
 }
 
 // // Fetching Data for particular second
-// function getDataForSecond(second, mac) {
+// function getDataForSecond(second, ip) {
 //   return csvData.find(row =>
-//     parseInt(row.seconds) === second && row.mac === mac
+//     parseInt(row.seconds) === second && row.ip === ip
 //   );
 // }
 
 function preIndexCSVData() {
-  console.log('⚡ Pre-indexing CSV data...');
+  console.log("⚡ Pre-indexing CSV data...");
 
   csvDataBySecond.clear(); // Clear any existing data
 
   // Index by SECOND (for dispatcher)
-  csvData.forEach(row => {
+  csvData.forEach((row) => {
     const second = parseInt(row.seconds);
     if (!csvDataBySecond.has(second)) {
       csvDataBySecond.set(second, []);
@@ -233,27 +217,36 @@ function preIndexCSVData() {
   console.log(`⚡ Indexed ${csvDataBySecond.size} seconds`);
 
   // Debug: Show index statistics
-  console.log('📊 Index Statistics:');
-  const secondsWithData = Array.from(csvDataBySecond.keys()).sort((a, b) => a - b);
-  const maxDataInSecond = Math.max(...Array.from(csvDataBySecond.values()).map(arr => arr.length));
-  console.log(`   Seconds range: ${secondsWithData[0]} to ${secondsWithData[secondsWithData.length - 1]}`);
+  console.log("📊 Index Statistics:");
+  const secondsWithData = Array.from(csvDataBySecond.keys()).sort(
+    (a, b) => a - b,
+  );
+  const maxDataInSecond = Math.max(
+    ...Array.from(csvDataBySecond.values()).map((arr) => arr.length),
+  );
+  console.log(
+    `   Seconds range: ${secondsWithData[0]} to ${secondsWithData[secondsWithData.length - 1]}`,
+  );
   console.log(`   Most data in one second: ${maxDataInSecond}`);
 }
 
-
-function sendPacketForRow(client, row, mac, index) {
-  const insideTemp = parseFloat(row.inside_temp) || (35 + Math.random() * 3);
-  const outsideTemp = parseFloat(row.outside_temp) || (insideTemp + 5 + Math.random() * 3);
-  const waterLeakage = parseInt(row.water_leakage) || (Math.random() < 0.2 ? 1 : 0);
-  const waterLogging = parseInt(row.water_logging) || (Math.random() < 0.2 ? 1 : 0);
+function sendPacketForRow(client, row, ip, index) {
+  const insideTemp = parseFloat(row.inside_temp) || 35 + Math.random() * 3;
+  const outsideTemp =
+    parseFloat(row.outside_temp) || insideTemp + 5 + Math.random() * 3;
+  const waterLeakage =
+    parseInt(row.water_leakage) || (Math.random() < 0.2 ? 1 : 0);
+  const waterLogging =
+    parseInt(row.water_logging) || (Math.random() < 0.2 ? 1 : 0);
 
   // Random values for other fields
-  const humidity = parseFloat(row.humidity) || (55 + Math.random() * 5);
+  const humidity = parseFloat(row.humidity) || 55 + Math.random() * 5;
   const lockStatus = Math.random() < 0.5 ? 1 : 0;
   const doorStatus = 0;
-  const inputVoltage = parseFloat(row.input_volt) || (33 + Math.random() * 2);
-  const outputVoltage = parseFloat(row.output_volt) || (3.3 + Math.random() * 0.1);
-  const batteryBackup = parseFloat(row.battery_back) || (12 + Math.random() * 3);
+  const inputVoltage = parseFloat(row.input_volt) || 33 + Math.random() * 2;
+  const outputVoltage =
+    parseFloat(row.output_volt) || 3.3 + Math.random() * 0.1;
+  const batteryBackup = parseFloat(row.battery_back) || 12 + Math.random() * 3;
 
   const alarmActive = waterLogging || waterLeakage;
   const fireAlarm = 0;
@@ -273,7 +266,7 @@ function sendPacketForRow(client, row, mac, index) {
 
   let fanStatusBits = 0;
   for (let i = 0; i < 6; i++) {
-    fanStatusBits |= (fanStatuses[i] << (i * 2));
+    fanStatusBits |= fanStatuses[i] << (i * 2);
   }
   const fanStatusBuf = Buffer.alloc(2);
   fanStatusBuf.writeUInt16LE(fanStatusBits, 0);
@@ -285,7 +278,7 @@ function sendPacketForRow(client, row, mac, index) {
 
   // Build packet
   const packet = Buffer.concat([
-    Buffer.from(mac.padEnd(17, ' '), 'utf-8'),
+    Buffer.from(ip.padEnd(17, " "), "utf-8"),
     toFloatLE(humidity),
     toFloatLE(insideTemp),
     toFloatLE(outsideTemp),
@@ -300,44 +293,61 @@ function sendPacketForRow(client, row, mac, index) {
       fan2,
       fan3,
       fan4,
-      PADDING_BYTE // padding (placed at offset 51)
+      PADDING_BYTE, // padding (placed at offset 51)
     ]),
     fanStatusBuf,
     failBuf,
   ]);
 
-  console.log(`[${mac}] CSV: Temp=${insideTemp}°C, WaterLeak=${waterLeakage}, WaterLog=${waterLogging}`);
-  console.log(`[${mac}] Packet padding byte at offset 51: 0x${packet[51].toString(16)}`);
+  console.log(
+    `[${ip}] CSV: Temp=${insideTemp}°C, WaterLeak=${waterLeakage}, WaterLog=${waterLogging}`,
+  );
+  // console.log(`[${ip}] Packet padding byte at offset 51: 0x${packet[51].toString(16)}`);
   client.write(packet);
 }
 
-
-function startDevice(mac, index) {
+function startDevice(ip, index) {
   try {
     // const client = net.createConnection({ host: '98.88.250.83', port: 4000 });
-    const client = net.createConnection({ host: '0.0.0.0', port: 4000 });
-    console.log("Client connected", mac);
+    // const client = net.createConnection({ host: '172.16.113.225', port: 4000 });
+    const client = net.createConnection({
+      host: process.env.EMS_TCP_HOST,
+      port: Number(process.env.EMS_TCP_PORT) || 4000,
+    });
+    console.log("Client connected", ip);
 
     // 🔧 NEW: Store this device in our connected devices map
-    connectedDevices.set(mac, client);
+    connectedDevices.set(ip, client);
 
-    client.on('connect', () => {
-      console.log(`✅ Connected as ${mac}`);
+    client.on("connect", () => {
+      console.log(`✅ Connected as ${ip}`);
 
       if (isCSVMode && csvData.length > 0) {
-        console.log(`📄 ${mac} waiting for CSV data dispatcher...`);
+        console.log(`📄 ${ip} waiting for CSV data dispatcher...`);
         // Device will receive data from startDataDispatcher()
       } else if (!isCSVMode || csvData.length === 0) {
         // } else if (!isCSVMode === false) {
-        console.log(`🔄 ${mac} starting in RANDOM mode`);
+        console.log(`🔄 ${ip} starting in RANDOM mode`);
 
         // SENDING 1 PACKET / 3 SECONDS / DEVICE
-        const SEND_INTERVAL = 3000; // 3 seconds
+        const SEND_INTERVAL = 5000; // 3 seconds
         const PHASE_OFFSET_MS = (index * 1000) / TOTAL_DEVICES;
 
         let sendCount = 0;
         const isHealthyDevice = index >= TOTAL_DEVICES - 2;
-        const isDisconnectedSim = index >= TOTAL_DEVICES - 5 && index < TOTAL_DEVICES - 2;
+        const isDisconnectedSim =
+          index >= TOTAL_DEVICES - 5 && index < TOTAL_DEVICES - 2;
+
+        // DEVICE ALARM CLASSIFICATION
+        let deviceAlarmType;
+
+        if (index < TOTAL_DEVICES * 0.4) {
+          deviceAlarmType = "STATUS";
+        } else if (index < TOTAL_DEVICES * 0.8) {
+          deviceAlarmType = "GAUGE";
+        } else {
+          deviceAlarmType = "BOTH";
+        }
 
         let alarmStart = 5 + Math.floor(Math.random() * 5);
         let alarmDuration = 2 + Math.floor(Math.random() * 2);
@@ -346,63 +356,159 @@ function startDevice(mac, index) {
         const interval = setInterval(() => {
           sendCount++;
 
-          console.log(`\n🎲 [${mac}] RANDOM MODE - Packet #${sendCount}`);
+          console.log(`\n🎲 [${ip}] RANDOM MODE - Packet #${sendCount}`);
 
           // Disconnection Simulation
           if (isDisconnectedSim && sendCount >= 3) {
-            console.log(`❌ [${mac}] DISCONNECTING after ${sendCount} packets`);
+            console.log(`❌ [${ip}] DISCONNECTING after ${sendCount} packets`);
             clearInterval(interval);
-            connectedDevices.delete(mac); // 🔧 NEW: Remove from map
+            connectedDevices.delete(ip); // 🔧 NEW: Remove from map
             client.end();
 
             const reconnectDelay = 10000 + Math.random() * 10000;
-            console.log(`🔄 [${mac}] Will reconnect in ${(reconnectDelay / 1000).toFixed(1)}s`);
-            setTimeout(() => startDevice(mac, index), reconnectDelay);
+            console.log(
+              `🔄 [${ip}] Will reconnect in ${(reconnectDelay / 1000).toFixed(1)}s`,
+            );
+            setTimeout(() => startDevice(ip, index), reconnectDelay);
             return;
           }
 
           // Toggle alarm phase
           if (isHealthyDevice) {
-            if (sendCount >= alarmStart && sendCount < alarmStart + alarmDuration) {
+            console.log("Healthy device count");
+            if (
+              sendCount >= alarmStart &&
+              sendCount < alarmStart + alarmDuration
+            ) {
               inAlarmPhase = true;
-              console.log(`🚨 [${mac}] ALARM PHASE ACTIVATED`);
+              console.log(`🚨 [${ip}] ALARM PHASE ACTIVATED`);
             } else {
               inAlarmPhase = false;
-              console.log(`✅ [${mac}] NORMAL PHASE`);
+              console.log(`✅ [${ip}] NORMAL PHASE`);
             }
 
             if (sendCount >= alarmStart + alarmDuration) {
               alarmStart = sendCount + 5 + Math.floor(Math.random() * 5);
               alarmDuration = 2 + Math.floor(Math.random() * 2);
-              console.log(`🔄 [${mac}] Next alarm at packet #${alarmStart}`);
+              console.log(`🔄 [${ip}] Next alarm at packet #${alarmStart}`);
             }
           }
 
+          // Overall alarm trigger
           const triggerAlarm = !isHealthyDevice || inAlarmPhase;
 
+          // Independent alarm triggers
+          const triggerGaugeAlarm =
+            triggerAlarm &&
+            (deviceAlarmType === "GAUGE" || deviceAlarmType === "BOTH");
+
+          const triggerStatusAlarm =
+            triggerAlarm &&
+            (deviceAlarmType === "STATUS" || deviceAlarmType === "BOTH");
+
           // SENSOR DATA GENERATION
-          const humidity = simulatorState.mode === 'random' ? triggerAlarm ? 85 + Math.random() * 10 : 55 + Math.random() * 5 : simulatorState.humidity;
+
+          // GAUGE ALARMS
+          const humidity =
+            simulatorState.mode === "random"
+              ? triggerGaugeAlarm
+                ? 85 + Math.random() * 10
+                : 55 + Math.random() * 5
+              : simulatorState.humidity;
+
+          const insideTemp =
+            simulatorState.mode === "random"
+              ? triggerGaugeAlarm
+                ? 55 + Math.random() * 10
+                : 35 + Math.random() * 5
+              : simulatorState.insideTemperature;
+
+          const outsideTemp =
+            simulatorState.mode === "random"
+              ? triggerGaugeAlarm
+                ? 65 + Math.random() * 10
+                : 40 + Math.random() * 5
+              : simulatorState.outsideTemperature;
+
+          const inputVoltage = triggerGaugeAlarm
+            ? 4000 + Math.random() * 10
+            : 4000 + Math.random() * 10;
+
+          const outputVoltage =
+            simulatorState.mode === "random"
+              ? triggerGaugeAlarm
+                ? 5000 + Math.random() * 10
+                : 5000 + Math.random() * 10
+              : simulatorState.outputVoltage;
+
+          const hupsDVC = triggerGaugeAlarm
+            ? 2.5 + Math.random() * 10
+            : 3.3 + Math.random() * 10;
+
+          const hupsBat = triggerGaugeAlarm
+            ? 2.5 + Math.random() * 10
+            : 3.3 + Math.random() * 10;
+
+          const batteryBackup = 3;
+
+          // const batteryBackup = triggerAlarm ? 12 + Math.random() * 2 : 20 + Math.random() * 3;
           // const humidity = 82;
           // const insideTemp = 80;
-          const insideTemp = simulatorState.mode === 'random' ? triggerAlarm ? 55 + Math.random() * 10 : 35 + Math.random() * 5 : simulatorState.insideTemperature;
           // const outsideTemp = 80;
-          const outsideTemp = simulatorState.mode === 'random' ? triggerAlarm ? 65 + Math.random() * 10 : 40 + Math.random() * 5 : simulatorState.outsideTemperature;
-          const lockStatus = simulatorState.mode === 'random' ? Math.random() < 0.5 ? 1 : 0 : simulatorState.lock ? 1 : 0;
           // const doorStatus = Math.random() < 0.5 ? 1 : 0;
-          console.log("Lock Status: ", lockStatus);
-          const doorStatus = simulatorState.mode === 'random' ? Math.random() < 0.5 ? 1 : 0 : simulatorState.door ? 1 : 0;
-          const waterLogging = simulatorState.mode === 'random' ? triggerAlarm && Math.random() < 0.2 ? 1 : 0 : simulatorState.logging ? 1 : 0;
-          const waterLeakage = simulatorState.mode === 'random' ? !triggerAlarm && Math.random() < 0.2 ? 1 : 0 : simulatorState.leakage ? 1 : 0;
-          const outputVoltage = simulatorState.mode === "random" ? triggerAlarm ? 2.5 + Math.random() * 10 : 3.3 + Math.random() * 10 : simulatorState.outputVoltage;
-          const hupsDVC = simulatorState.mode === "random" ? triggerAlarm ? 2.5 + Math.random() * 10 : 3.3 + Math.random() * 10 : simulatorState.outputVoltage;
-          // const inputVoltage = 80;
-          const inputVoltage = simulatorState.mode === "random" ? triggerAlarm ? 2.5 + Math.random() * 10 : 3.3 + Math.random() * 10 : simulatorState.outputVoltage;
-          const hupsBat = simulatorState.mode === "random" ? triggerAlarm ? 2.5 + Math.random() * 10 : 3.3 + Math.random() * 10 : simulatorState.outputVoltage;
-          // const batteryBackup = triggerAlarm ? 12 + Math.random() * 2 : 20 + Math.random() * 3;
-          const batteryBackup = 40;
+
+          // STATUS ALARMS
+          const lockStatus =
+            simulatorState.mode === "random"
+              ? triggerStatusAlarm
+                ? 1
+                : 0
+              : simulatorState.lock
+                ? 1
+                : 0;
+
+          const doorStatus =
+            simulatorState.mode === "random"
+              ? triggerStatusAlarm
+                ? 1
+                : 0
+              : simulatorState.door
+                ? 1
+                : 0;
+
+          const waterLogging =
+            simulatorState.mode === "random"
+              ? triggerStatusAlarm && Math.random() < 0.2
+                ? 1
+                : 0
+              : simulatorState.logging
+                ? 1
+                : 0;
+
+          const waterLeakage =
+            simulatorState.mode === "random"
+              ? !triggerStatusAlarm && Math.random() < 0.2
+                ? 1
+                : 0
+              : simulatorState.leakage
+                ? 1
+                : 0;
+
+          const fireAlarm =
+            simulatorState.mode === "random"
+              ? triggerStatusAlarm && Math.random() < 0.5
+                ? 1
+                : 0
+              : simulatorState.fireAlarm
+                ? 1
+                : 0;
+
           const alarmActive = waterLogging || waterLeakage;
-          const fireAlarm = simulatorState.mode === 'random' ? Math.random() < 0.5 ? 1 : 0 : simulatorState.fireAlarm ? 1 : 0;
+
+          // const inputVoltage = 80;
           // const fireAlarm = 1;
+
+          // console.log("Lock Status: ", lockStatus);
 
           // INDIVIDUAL FAN STATUS (0=OFF, 1=ON, 2=FAIL)
           let fanStatuses = [];
@@ -446,13 +552,12 @@ function startDevice(mac, index) {
 
           let fanStatusBits = 0;
           for (let i = 0; i < 6; i++) {
-            fanStatusBits |= (fanStatuses[i] << (i * 2));
+            fanStatusBits |= fanStatuses[i] << (i * 2);
           }
           const fanStatusBuf = Buffer.alloc(2);
           fanStatusBuf.writeUInt16LE(fanStatusBits, 0);
 
-          console.log(`🎛️ [${mac}] Fans Status: [${fanStatusBits}]`);
-
+          // console.log(`🎛️ [${ip}] Fans Status: [${fanStatusBits}]`);
 
           // FAN GROUP STATUS
 
@@ -469,14 +574,25 @@ function startDevice(mac, index) {
           const fan3 = 1;
           const fan4 = 1;
 
-
           // let failMask = 0;
           // for (let bit = 0; bit <= 5; bit++) {
           //   if (triggerAlarm && Math.random() < 0.1) failMask |= (1 << bit);
           // }
 
-          let pwsFailCount = Math.floor(Math.random() * 4); // Random 0 or 3
-          let failMask2 = Math.floor(Math.random() * 256); // Random 0 or 1
+          let pwsFailCount = 0; // Random 0 or 3
+
+          const hupsAlarms = [1, 1, 1, 1, 1, 1];
+          // const hupsAlarms = [0, 0, 0, 0, 0, 0];
+
+          let hupsAlarmsBit = 0;
+
+          for (let i = 0; i < hupsAlarms.length; i++) {
+            hupsAlarmsBit |= (hupsAlarms[i] ? 1 : 0) << i;
+          }
+
+          const hupsAlarmsBuf = Buffer.from([hupsAlarmsBit]);
+          // hupsAlarmsBuf.writeUInt16LE(hupsAlarmsBit, 0);
+
           let failMask3 = Math.floor(Math.random() * 256); // Random 0 or 1
           let failMask4 = Math.floor(Math.random() * 256); // Random 0 or 1
 
@@ -490,10 +606,10 @@ function startDevice(mac, index) {
           // failBuf4.writeUInt16LE(failMask4, 0);
 
           const packet = Buffer.concat([
-            // Buffer.from(mac.padEnd(17, ' '), 'utf-8'), //0-16
-            ipStringToAsciiHexBuffer(mac),
-            Buffer.alloc(9, 0x00),   // 9 bytes ZERO padding
-            toFloatLE(humidity),  //17-20
+            // Buffer.from(ip.padEnd(17, ' '), 'utf-8'), //0-16
+            ipStringToAsciiHexBuffer(ip),
+            Buffer.alloc(9, 0x00), // 9 bytes ZERO padding
+            toFloatLE(humidity), //17-20
             toFloatLE(insideTemp), //21-24
             toFloatLE(outsideTemp), //25-28
             Buffer.from([lockStatus, doorStatus, waterLogging, waterLeakage]), //29-32
@@ -511,171 +627,64 @@ function startDevice(mac, index) {
               fanGroupStatus[3],
               // PADDING_BYTE0
               // 0x43
-              0
+              0,
             ]), //45-51
             fanStatusBuf, //52-53
             Buffer.from([pwsFailCount]), //54
-            Buffer.from([failMask2]), //55
+            hupsAlarmsBuf, //55
             Buffer.from([failMask3]), //56
             Buffer.from([failMask4]), //57
           ]);
 
+          // const len = new TextEncoder().encode(JSON.stringify(outputVoltage)).length;
+          // console.log(`Byte used by packet: ${len}`);
 
-          const len = new TextEncoder().encode(JSON.stringify(outputVoltage)).length;
-          console.log(`Byte used by packet: ${len}`);
-
-          const status = isDisconnectedSim && sendCount >= 3 ? '❌ DISCONNECTED' : triggerAlarm ? '🚨 ALARM' : '✅ NORMAL';
-          console.log(`📤 [${mac}] ${status} | Sending packet PACKET ${packet.toString('hex')} of COUNT #${sendCount}`);
-          console.log(`[${mac}] Packet padding byte at offset 51: 0x${packet[51]}`);
+          const status =
+            isDisconnectedSim && sendCount >= 3
+              ? "❌ DISCONNECTED"
+              : triggerAlarm
+                ? "🚨 ALARM"
+                : "✅ NORMAL";
+          // console.log(`📤 [${ip}] ${status} | Sending packet PACKET ${packet.toString('hex')} of COUNT #${sendCount}`);
           console.log(
-            "Simulator sending IP bytes:",
-            packet.slice(0, 4)
+            `📤 [${ip}] ${status} | Sending packet of COUNT #${sendCount}`,
           );
+          // console.log(`[${ip}] Packet padding byte at offset 51: 0x${packet[51]}`);
+          // console.log(
+          //   "Simulator sending IP bytes:",
+          //   packet.slice(0, 4)
+          // );
 
           client.write(packet);
         }, SEND_INTERVAL);
 
-        client.on('close', () => {
-          console.warn(`🔌 [${mac}] CONNECTION CLOSED`);
-          connectedDevices.delete(mac); // 🔧 NEW: Remove from map
+        client.on("close", () => {
+          console.warn(`🔌 [${ip}] CONNECTION CLOSED`);
+          connectedDevices.delete(ip); // 🔧 NEW: Remove from map
           clearInterval(interval);
         });
       }
     });
 
-    client.on('error', (err) => {
-      console.error(`💥 [${mac}] CONNECTION ERROR:`, err.message);
-      connectedDevices.delete(mac); // 🔧 NEW: Remove from map
-      setTimeout(() => startDevice(mac, index), 5000);
+    client.on("error", (err) => {
+      console.error(`💥 [${ip}] CONNECTION ERROR:`, err.message);
+      connectedDevices.delete(ip); // 🔧 NEW: Remove from map
+      setTimeout(() => startDevice(ip, index), 5000);
     });
 
-    client.on('close', () => {
-      console.warn(`🔌 [${mac}] CONNECTION CLOSED`);
-      connectedDevices.delete(mac); // 🔧 NEW: Remove from map
+    client.on("close", () => {
+      console.warn(`🔌 [${ip}] CONNECTION CLOSED`);
+      connectedDevices.delete(ip); // 🔧 NEW: Remove from map
     });
-
   } catch (err) {
-    console.error(`💥 [${mac}] START DEVICE ERROR:`, err);
-    setTimeout(() => startDevice(mac, index), 5000);
+    console.error(`💥 [${ip}] START DEVICE ERROR:`, err);
+    setTimeout(() => startDevice(ip, index), 5000);
   }
 }
 
-
-// function startDevice(mac, index) {
-//   try {
-//     const client = net.createConnection({ host: 'localhost', port: 4000 });
-//     client.on('connect', () => {
-//       console.log(`✅ Connected as ${mac}`);
-
-//       if (isCSVMode && csvData.length > 0) {
-//         console.log(`📄 ${mac} starting in CSV mode`);
-
-//         // Get ALL data for this specific device and sort by seconds
-//         const deviceData = csvData
-//           .filter(row => row.mac === mac)
-//           .sort((a, b) => parseInt(a.seconds) - parseInt(b.seconds));
-
-//         console.log(`📊 ${mac} has ${deviceData.length} data points`);
-
-//         if (deviceData.length === 0) {
-//           console.log(`❌ No CSV data for ${mac}, switching to random mode`);
-//           isCSVMode = false;
-//           client.end();
-//           setTimeout(() => startDevice(mac, index), 1000);
-//           return;
-//         }
-
-//         let dataIndex = 0;
-
-//         const interval = setInterval(() => {
-//           if (dataIndex >= deviceData.length) {
-//             console.log(`📄 CSV data completed for ${mac}! Switching to random mode...`);
-//             clearInterval(interval);
-//             isCSVMode = false;
-//             client.end();
-//             setTimeout(() => startDevice(mac, index), 1000);
-//             return;
-//           }
-
-//           const row = deviceData[dataIndex];
-//           console.log(`⏰ [${mac}] Processing second ${row.seconds} (${dataIndex + 1}/${deviceData.length})`);
-
-//           sendPacketForRow(client, row, mac, index);
-//           dataIndex++;
-
-//         }, 2000);
-//       } else {
-//         console.log(`🔄 ${mac} starting in random mode`);
-//         console.log(`🔄 ${mac} starting in random mode`);
-
-//         let sendCount = 0;
-//         const isHealthyDevice = index >= TOTAL_DEVICES - 2;
-//         const isDisconnectedSim = index >= TOTAL_DEVICES - 5 && index < TOTAL_DEVICES - 2;
-
-//         let alarmStart = 5 + Math.floor(Math.random() * 5);
-//         let alarmDuration = 2 + Math.floor(Math.random() * 2);
-//         let inAlarmPhase = false;
-
-//         const interval = setInterval(() => {
-//           sendCount++;
-
-//           // Disconnection Simulation
-//           if (isDisconnectedSim && sendCount >= 3) {
-//             console.log(`❌ [${mac}] Disconnecting after ${sendCount} packets`);
-//             clearInterval(interval);
-//             client.end();
-
-//             const reconnectDelay = 10000 + Math.random() * 10000;
-//             console.log(`🔄 [${mac}] Will reconnect in ${(reconnectDelay / 1000).toFixed(1)}s`);
-//             setTimeout(() => startDevice(mac, index), reconnectDelay);
-//             return;
-//           }
-
-//           // Toggle alarm phase
-//           if (isHealthyDevice) {
-//             if (sendCount >= alarmStart && sendCount < alarmStart + alarmDuration) {
-//               inAlarmPhase = true;
-//             } else {
-//               inAlarmPhase = false;
-//             }
-
-//             if (sendCount >= alarmStart + alarmDuration) {
-//               alarmStart = sendCount + 5 + Math.floor(Math.random() * 5);
-//               alarmDuration = 2 + Math.floor(Math.random() * 2);
-//             }
-//           }
-
-//           // Your existing random data generation code here...
-//           const triggerAlarm = !isHealthyDevice || inAlarmPhase;
-
-//           // ... (keep all your random sensor data generation code)
-
-//           const status = isDisconnectedSim && sendCount >= 3 ? '❌ DISCONNECTED' : triggerAlarm ? '🚨 ALARM' : '✅ NORMAL';
-//           console.log(`[${mac}] ${status} | Packet #${sendCount}`);
-//           // client.write(packet); // Your existing packet sending
-
-//         }, 2000);
-
-//       }
-//     });
-
-//     client.on('error', (err) => {
-//       console.error(`${mac} connection error:`, err);
-//     });
-
-//     client.on('close', () => {
-//       console.warn(`${mac} connection closed`);
-//     });
-
-//   } catch (err) {
-//     console.error(`Error in startDevice for ${mac}:`, err);
-//   }
-// }
-
-
 // 🔧 NEW: Central Data Dispatcher
 function startDataDispatcher() {
-  console.log('🚀 Starting CENTRAL DATA DISPATCHER');
+  console.log("🚀 Starting CENTRAL DATA DISPATCHER");
 
   const interval = setInterval(() => {
     console.log(`\n🕒 === DISPATCHING SECOND ${currentSecond} ===`);
@@ -683,20 +692,21 @@ function startDataDispatcher() {
     // data for current second (any MAC)
     const allDataThisSecond = csvDataBySecond.get(currentSecond) || [];
 
-
-    console.log(`📊 Found ${allDataThisSecond.length} data entries for second ${currentSecond}`);
+    console.log(
+      `📊 Found ${allDataThisSecond.length} data entries for second ${currentSecond}`,
+    );
 
     if (allDataThisSecond.length === 0) {
       console.log(`⏭️ No data for any device at second ${currentSecond}`);
     } else {
       // Parsing each data entry to the appropriate device
-      allDataThisSecond.forEach(dataRow => {
-        const targetMAC = dataRow.mac;
+      allDataThisSecond.forEach((dataRow) => {
+        const targetMAC = dataRow.ip;
 
         console.log(`🎯 Dispatching to ${targetMAC}:`, {
           humidity: dataRow.humidity,
           temp: dataRow.inside_temp,
-          outside_temp: dataRow.outside_temp
+          outside_temp: dataRow.outside_temp,
         });
 
         // 3. Find the client for this MAC
@@ -704,7 +714,7 @@ function startDataDispatcher() {
 
         if (client && client.writable) {
           // Find device index for logging
-          const deviceIndex = devices.findIndex(d => d === targetMAC);
+          const deviceIndex = devices.findIndex((d) => d === targetMAC);
           sendPacketForRow(client, dataRow, targetMAC, deviceIndex);
           console.log(`✅ Data sent to ${targetMAC}`);
         } else {
@@ -716,67 +726,76 @@ function startDataDispatcher() {
     // Moving to next second
     const previousSecond = currentSecond;
     currentSecond++;
-    console.log(`🔄 Moving to next second: ${previousSecond} → ${currentSecond}`);
+    console.log(
+      `🔄 Moving to next second: ${previousSecond} → ${currentSecond}`,
+    );
 
     // Check if we've reached the end of CSV timeline
     if (csvData.length > 0) {
-      const maxSecond = Math.max(...csvData.map(row => parseInt(row.seconds)));
-      console.log(`📈 Max second in CSV: ${maxSecond}, Current: ${currentSecond}`);
+      const maxSecond = Math.max(
+        ...csvData.map((row) => parseInt(row.seconds)),
+      );
+      console.log(
+        `📈 Max second in CSV: ${maxSecond}, Current: ${currentSecond}`,
+      );
 
       if (currentSecond > maxSecond) {
-        console.log('🏁 CSV timeline completed! Switching all devices to RANDOM mode');
+        console.log(
+          "🏁 CSV timeline completed! Switching all devices to RANDOM mode",
+        );
         clearInterval(interval);
         isCSVMode = false;
 
         // All devices will now operate in random mode (handled in startDevice)
       }
     }
-
   }, 3000); // Dispatch every 3 seconds
 }
 
 async function initializeSimulator() {
   try {
     if (isCSVMode === true) {
-
-      console.log('📄 Attempting to load CSV data...');
-      csvData = await readCSV(process.env.CSV_PATH || './sim_pack2.csv');
+      console.log("📄 Attempting to load CSV data...");
+      csvData = await readCSV(process.env.CSV_PATH || "./sim_pack2.csv");
 
       preIndexCSVData();
 
       // 🔍 Debug: Analyze CSV data
-      const uniqueMACs = [...new Set(csvData.map(row => row.mac))];
+      const uniqueMACs = [...new Set(csvData.map((row) => row.ip))];
       console.log(`🔍 CSV Analysis:`);
       console.log(`   Total rows: ${csvData.length}`);
       console.log(`   Unique MACs: ${uniqueMACs.length}`);
-      console.log(`   MACs in CSV: ${uniqueMACs.join(', ')}`);
+      console.log(`   MACs in CSV: ${uniqueMACs.join(", ")}`);
 
       // Show seconds distribution
-      const secondsSample = [...new Set(csvData.map(row => parseInt(row.seconds)))].sort((a, b) => a - b).slice(0, 10);
-      console.log(`   First 10 seconds: [${secondsSample.join(', ')}]`);
+      const secondsSample = [
+        ...new Set(csvData.map((row) => parseInt(row.seconds))),
+      ]
+        .sort((a, b) => a - b)
+        .slice(0, 10);
+      console.log(`   First 10 seconds: [${secondsSample.join(", ")}]`);
 
       // Start all devices
       for (let i = 0; i < TOTAL_DEVICES; i++) {
-        const mac = generateIP(i);
-        startDevice(mac, i);
-        devices.push(mac);
+        const ip = generateIP(i);
+        startDevice(ip, i);
+        devices.push(ip);
       }
 
       // 🔧 NEW: Start the central data dispatcher after a brief delay
       setTimeout(() => {
         startDataDispatcher();
       }, 3000);
-
     } else {
-      console.log('❌ CSV not found, using FULL RANDOM mode...');
+      console.log("❌ CSV not found, using FULL RANDOM mode...");
       isCSVMode = false;
 
       // Start all devices in random mode
       for (let i = 0; i < TOTAL_DEVICES; i++) {
-        const mac = generateIP(i);
-        console.log("MAC", typeof (mac));
-        startDevice(mac, i);
-        devices.push(mac);
+        const ip = generateIP(i);
+        console.log("MAC", typeof ip);
+        startDevice(ip, i);
+        devices.push(ip);
       }
     }
   } catch (err) {
@@ -788,11 +807,10 @@ async function initializeSimulator() {
 initializeSimulator();
 
 // Graceful shutdown
-process.on('SIGINT', () => {
-  console.log('\n🛑 Stopping simulator...');
+process.on("SIGINT", () => {
+  console.log("\n🛑 Stopping simulator...");
   process.exit(0);
 });
-
 
 /* // Start all devices
 let index = 0;
@@ -802,9 +820,9 @@ const spawnInterval = setInterval(() => {
     console.log('✅ All simulated devices started.');
     return;
   }
-  const mac = generateMac(index);
-  startDevice(mac, index);
-  devices.push(mac);
+  const ip = generateMac(index);
+  startDevice(ip, index);
+  devices.push(ip);
   index++;
 }, 10);
  */

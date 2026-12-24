@@ -1,0 +1,39 @@
+✔ DONE - Ping Matrics is not included in the document @done(26-11-24 16:01)
+✔ Alarm and Device Status computation (yellow, red, orange) to be removed from frontend & existing backend API for NMS to be used. @done(26-11-24 16:01)
+✔ DONE - NMS Device Status alarm issue: After device goes down device status alarm should be active @done(26-11-24 16:01)
+✔ DONE - Redis and In-memory Cache - Device status, Current Alarms, Ping Records @done(26-11-24 16:01)
+✔ DONE - Current alarms are not saving in the DB @done(26-11-24 16:01)
+✔ DONE – RabbitMQ connection optimization using a shared connection promise. @done(26-11-24 16:01)
+✔ DONE – Independent RabbitMQ channels for each consumer. @done(26-11-24 16:01)
+✔ DONE – Sensor readings publishing to sensor_readings_queue from server_IP.js. @done(26-11-24 16:01)
+✔ DONE – MongoDB reading persistence moved from the TCP server to a separate readingWorker.js. @done(26-11-24 16:01)
+✔ DONE – Batch processing of sensor readings (1,000 readings per batch or 10-second flush interval). @done(26-11-24 16:01)
+✔ DONE – MongoDB bulkWrite() implementation with duplicate prevention using reading \_id. @done(26-11-24 16:01)
+✔ DONE – RabbitMQ publisher confirmation added for sensor readings. @done(26-11-24 10:30)
+✔ Adding seperate env and docker compose for production and development @done(26-12-02 10:29)
+✔ docker setup with registry @done(26-12-02 10:29)
+- DONE – Batch consumer acknowledgement updated to handle channel reconnections safely.
+- PENDING – Delayed retry mechanism and dead-letter queue for failed reading batches.
+- PENDING – Durable local outbox to protect sensor readings during RabbitMQ outages.
+- PARTIALLY - Device availability API added but run hours to be fetched from the HUPS
+- Can change alarms according to threshold (diff. alarm if threshold is less than min and diff. alarm if threshold in greater than max)
+- Have to add HUPS values to the alarm service (Output voltage, UPS Output Volt, Inverter alarms to be added), have to know the updated packet structure from sir.
+- MongoDB EMS data backup
+✔ check "api/alarm-history" as baseDir var updated @done(26-12-12 16:28)
+☐ reduce docker image size
+☐ Optimize IP input tag in Historical Tab
+☐ window.prompt to be removed
+☐ Store OTP log - when, from which IP & to which mobile number OTP sent
+
+FIRMWARE CHANGES:
+
+1. Test mode - Lock relay off duration, Data from iMoni in every 5 seconds
+2. Debug Mode of all tests in TCP port so that easy to debug - Key
+3. Camera command - Take snapshot at any time from the EMS
+
+
+ERROR FACED WHILE SETIING UP DOCKER IMAGE: 
+    1. PORT in use: Port changed from 5672 to 5673. 
+    2. Alarm history API fixed
+    3. Data not receiving by backend due to IP
+

@@ -2,7 +2,6 @@
   "name": "iot-dashboard-frontend",
   "version": "0.1.0",
   "private": true,
-  "proxy": "http://127.0.0.1:5000",
   "dependencies": {
     "@testing-library/dom": "^10.4.0",
     "@testing-library/jest-dom": "^6.6.3",
@@ -12,10 +11,12 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "html5-qrcode": "^2.3.8",
+    "http-proxy-middleware": "^4.2.0",
     "leaflet": "^1.9.4",
     "lucide-react": "^0.563.0",
     "react": "18.2.0",
     "react-circular-progressbar": "^2.2.0",
+    "react-datepicker": "^9.1.0",
     "react-dom": "18.2.0",
     "react-gauge-component": "^1.2.64",
     "react-leaflet": "4.2.1",
@@ -36,8 +37,7 @@
   },
   "eslintConfig": {
     "extends": [
-      "react-app",
-      "react-app/jest"
+      "react-app"
     ]
   },
   "browserslist": {
