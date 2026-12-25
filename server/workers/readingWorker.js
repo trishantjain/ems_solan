@@ -1,4 +1,6 @@
-require("dotenv").config();
+require("dotenv").config({
+  path: path.join(__dirname, "/.env"),
+});
 
 const mongoose = require("mongoose");
 
