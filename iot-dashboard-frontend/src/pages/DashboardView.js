@@ -945,19 +945,23 @@ function DashboardView() {
 
   // Function: SENDING OTP TO OPEN LOCK
   const sendOTP = async (mobileNumber, smsGateIP) => {
-    console.log("Sending OTP api")
+    console.log("Sending OTP api");
     try {
       const res = await fetch(`/${API.send_otp}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ip: selectedMac, mobileNumber,smsgateip: "192.168.1.9" }),
+        body: JSON.stringify({
+          ip: selectedMac,
+          mobileNumber,
+          smsgateip: "192.168.1.9",
+        }),
       });
       const data = await res.json();
       setStatus(data.message);
 
-      console.log("OTP sent")
+      console.log("OTP sent");
 
-      setShowOTPPrompt(false)
+      setShowOTPPrompt(false);
     } catch (error) {
       console.error("Command error:", error);
       setStatus("Error sending command");
@@ -1593,6 +1597,8 @@ function DashboardView() {
 
                   <div className="alarm-line">
                     <h4>Alarms</h4>
+
+                    {/* CONTROLLER ALARMS */}
                     {alarmKeys.map((alarm, i) => (
                       <div key={i} className="alarm-indicator">
                         <div
@@ -1617,6 +1623,7 @@ function DashboardView() {
                         <div className="alarm-label">{alarm.Name}</div>
                       </div>
                     ))}
+
                     {statusKeys.map((status, i) => {
                       if (status.key !== "pwsFailCount") {
                         return (
@@ -1659,13 +1666,17 @@ function DashboardView() {
                     })}
                   </div>
 
+                  {/* HUPS ALARMS */}
                   <div className="alarm-line">
                     <h4>HUPS</h4>
                     {hupsKeys.map((hups, i) => (
                       <div key={i} className="alarm-indicator">
                         <div
                           className={`alarm-led ${
-                            latestReading[hups.key] ? "" : "active"
+                            latestReading[hups.key] === 1 &&
+                            latestReading[hups.key] !== "inveStatus"
+                              ? ""
+                              : "active"
                           }`}
                         />
                         <div className="alarm-label">{hups.Name}</div>
@@ -1732,7 +1743,10 @@ function DashboardView() {
                     </div>
 
                     <div className="fan-light">
-                      <button className="lock-btn" onClick={() => setShowOTPPrompt(true)}>
+                      <button
+                        className="lock-btn"
+                        onClick={() => setShowOTPPrompt(true)}
+                      >
                         🔐
                       </button>
                       <div className="fan-label">OTP</div>
