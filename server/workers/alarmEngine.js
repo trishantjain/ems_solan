@@ -219,7 +219,7 @@ function calculateAlarms(reading, thresholds) {
     });
   }
 
-  if (reading.inveStatus === 0) {
+  if (reading.inveStatus === 1) {
     alarms.major.push({
       key: "inverter",
       value: "Inverter Alarm",

@@ -156,7 +156,7 @@ module.exports = [
     unit: "",
 
     getDescription: (reading) =>
-      reading.inveStatus === 0 ? "Inverter failed" : "Inverter is normal",
+      reading.inveStatus === 1 ? "Inverter failed" : "Inverter is normal",
 
     getValue: (reading) => reading.inveStatus === 0,
 

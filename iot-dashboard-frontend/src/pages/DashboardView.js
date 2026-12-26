@@ -1002,7 +1002,7 @@ function DashboardView() {
     if (reading.pwsFailCount === 3) alarms.push("Password Blocked ");
     if (reading.mainStatus === 0) alarms.push("Main Alarm");
     if (reading.rectStatus === 0) alarms.push("Rectifier Alarm");
-    if (reading.inveStatus === 0) alarms.push("Inverter Alarm");
+    if (reading.inveStatus === 1) alarms.push("Inverter Alarm");
     if (reading.overStatus === 0) alarms.push("Overload Alarm");
     if (reading.mptStatus === 0) alarms.push("MPT Alarm");
     if (reading.mosfStatus === 0) alarms.push("MOSFET Alarm");
